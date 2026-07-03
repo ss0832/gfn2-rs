@@ -1,0 +1,65 @@
+[package]
+name = "gfn2-rs"
+version = "0.4.5"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["ss0832"]
+description = "Rust-native GFN2-xTB implementation with periodic electrostatics."
+# Binary targets are declared explicitly below; disable autodiscovery so a stray
+# or stale file under src/bin/ can never silently join (or break) the build.
+autobins = false
+
+[lib]
+name = "gfn2_rs_core"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "gfn2_rs"
+path = "src/bin/gfn2_rs.rs"
+
+[[bin]]
+name = "gfn2_check_elements"
+path = "src/bin/gfn2_check_elements.rs"
+
+[[bin]]
+name = "param_deriv"
+path = "src/bin/param_deriv.rs"
+
+[[bin]]
+name = "gradient_check"
+path = "src/bin/gradient_check.rs"
+
+[[bin]]
+name = "stress_check"
+path = "src/bin/stress_check.rs"
+
+[[bin]]
+name = "hessian_check"
+path = "src/bin/hessian_check.rs"
+
+[[bin]]
+name = "water_cluster_opt"
+path = "src/bin/water_cluster_opt.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[lints.clippy]
+correctness = "deny"
+suspicious = "deny"
+perf = "warn"
+complexity = "allow"
+style = "allow"
+
+[features]
+default = []
+python = ["dep:pyo3"]
+
+[dependencies]
+faer = { version = "0.24", default-features = false, features = ["std", "linalg"] }
+libm = "0.2"
+rayon = "1"
+pyo3 = { version = "0.23", optional = true, features = ["extension-module"] }

@@ -1,0 +1,572 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+extern crate gfn2_rs_core as gfn2_rs;
+use gfn2_rs::{
+    native_analytic_gradient, resolve_param_path, ChargedCellTreatment, ElectronicOptions,
+    Gfn2Error, Gfn2Parameters, Gfn2PbcModel, NativeAnalyticGradientOptions, PeriodicSystem, Result,
+    Vec3, AUTO_NPRIM, GFN2_PARAM_ENV,
+};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::{env, fs};
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("error: {err}");
+        std::process::exit(2);
+    }
+}
+
+fn run() -> Result<()> {
+    let _profile_guard = gfn2_rs::profile::report_on_drop();
+    let cli = Cli::parse(env::args().skip(1).collect())?;
+    cli.apply_aes_diagnostics();
+    let param_path =
+        resolve_param_path((!cli.param_path.is_empty()).then_some(cli.param_path.as_str()))?;
+    let params = Gfn2Parameters::from_file(&param_path)?;
+    let mut system = PeriodicSystem::from_xyz_file(&cli.xyz_path)?;
+    if cli.angstrom {
+        system.convert_angstrom_to_bohr();
+    }
+    let mut model = Gfn2PbcModel::new(params);
+    model.pbc_electrostatics.charged_cell = cli.charged_pbc;
+    let electronic = electronic_options(&cli);
+    let analytic = native_analytic_gradient(
+        &system,
+        &model,
+        NativeAnalyticGradientOptions {
+            electronic: electronic.clone(),
+            include_repulsion: true,
+            include_scc: true,
+            include_d4: cli.d4,
+            include_aes: cli.aes,
+            scf_tolerance_cap: 1.0e-10,
+            compute_stress: true,
+        },
+    )?;
+
+    let njobs = system.atoms.len() * 3;
+    let jobs = cli
+        .fd_components
+        .clone()
+        .unwrap_or_else(|| (0..njobs).collect::<Vec<_>>());
+    let fd_values = finite_difference_components(
+        &system,
+        &model,
+        &electronic,
+        cli.fd_step,
+        cli.fd_workers,
+        &jobs,
+    )?;
+
+    let mut rows = String::from(
+        "atom\taxis\tanalytic_Eh_per_bohr\tfinite_difference_Eh_per_bohr\tdiff_Eh_per_bohr\tabs_diff_Eh_per_bohr\n",
+    );
+    let mut sum2 = 0.0;
+    let mut max_abs = 0.0;
+    let mut max_label = String::new();
+    let mut count = 0usize;
+    for &job in &jobs {
+        let atom_idx = job / 3;
+        let axis = job % 3;
+        let fd = fd_values[job];
+        let an = axis_value(analytic.gradient[atom_idx], axis);
+        let diff = an - fd;
+        let abs = diff.abs();
+        if abs > max_abs {
+            max_abs = abs;
+            max_label = format!("{}{}", atom_idx + 1, axis_name(axis));
+        }
+        sum2 += diff * diff;
+        count += 1;
+        rows.push_str(&format!(
+            "{}\t{}\t{:.12e}\t{:.12e}\t{:.12e}\t{:.12e}\n",
+            atom_idx + 1,
+            axis_name(axis),
+            an,
+            fd,
+            diff,
+            abs
+        ));
+    }
+    let rms = (sum2 / count as f64).sqrt();
+    let header = format!(
+        "# xyz={}\n# total_Eh={:.12}\n# fd_step_bohr={:.6e}\n# rms_abs_diff_Eh_per_bohr={:.12e}\n# max_abs_diff_Eh_per_bohr={:.12e}\n# max_abs_component={}\n",
+        cli.xyz_path, analytic.total_energy, cli.fd_step, rms, max_abs, max_label
+    );
+    let output = format!("{header}{rows}");
+    if let Some(parent) = std::path::Path::new(&cli.out_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(&cli.out_path, output)?;
+    println!("gradient_check xyz {}", cli.xyz_path);
+    println!("total_Eh {:.12}", analytic.total_energy);
+    println!("fd_step_bohr {:.6e}", cli.fd_step);
+    println!("rms_abs_diff_Eh_per_bohr {:.12e}", rms);
+    println!("max_abs_diff_Eh_per_bohr {:.12e}", max_abs);
+    println!("max_abs_component {}", max_label);
+    println!("wrote {}", cli.out_path);
+    Ok(())
+}
+
+fn finite_difference_components(
+    system: &PeriodicSystem,
+    model: &Gfn2PbcModel,
+    electronic: &ElectronicOptions,
+    h: f64,
+    workers: usize,
+    selected_jobs: &[usize],
+) -> Result<Vec<f64>> {
+    let nat = system.atoms.len();
+    let njobs = nat * 3;
+    for &job in selected_jobs {
+        if job >= njobs {
+            return Err(Gfn2Error::InvalidInput(format!(
+                "finite-difference component index {job} is outside 0..{}",
+                njobs - 1
+            )));
+        }
+    }
+    if workers <= 1 || selected_jobs.len() <= 1 {
+        let mut out = vec![0.0; njobs];
+        for &job in selected_jobs {
+            let atom_idx = job / 3;
+            let axis = job % 3;
+            out[job] = finite_difference_component(system, model, electronic, atom_idx, axis, h)?;
+        }
+        return Ok(out);
+    }
+
+    let jobs = Arc::new(Mutex::new(selected_jobs.to_vec()));
+    let results = Arc::new(Mutex::new(vec![0.0_f64; njobs]));
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let nworkers = workers.min(selected_jobs.len()).max(1);
+    let mut handles = Vec::with_capacity(nworkers);
+    for _ in 0..nworkers {
+        let jobs = Arc::clone(&jobs);
+        let results = Arc::clone(&results);
+        let errors = Arc::clone(&errors);
+        let system = system.clone();
+        let model = model.clone();
+        let electronic = electronic.clone();
+        handles.push(thread::spawn(move || loop {
+            let job = {
+                let mut guard = jobs.lock().expect("gradient_check job mutex poisoned");
+                guard.pop()
+            };
+            let Some(job) = job else {
+                break;
+            };
+            let atom_idx = job / 3;
+            let axis = job % 3;
+            match finite_difference_component(&system, &model, &electronic, atom_idx, axis, h) {
+                Ok(value) => {
+                    let mut guard = results
+                        .lock()
+                        .expect("gradient_check result mutex poisoned");
+                    guard[job] = value;
+                }
+                Err(err) => {
+                    let mut guard = errors.lock().expect("gradient_check error mutex poisoned");
+                    guard.push(format!("{}{}: {err}", atom_idx + 1, axis_name(axis)));
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle
+            .join()
+            .map_err(|_| Gfn2Error::InvalidInput("gradient_check worker panicked".to_string()))?;
+    }
+    let error_message = {
+        let errors = errors.lock().expect("gradient_check error mutex poisoned");
+        if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("; "))
+        }
+    };
+    if let Some(message) = error_message {
+        return Err(Gfn2Error::InvalidInput(format!(
+            "finite-difference worker errors: {message}"
+        )));
+    }
+    let values = {
+        let guard = results
+            .lock()
+            .expect("gradient_check result mutex poisoned");
+        guard.clone()
+    };
+    Ok(values)
+}
+
+fn finite_difference_component(
+    system: &PeriodicSystem,
+    model: &Gfn2PbcModel,
+    electronic: &ElectronicOptions,
+    atom_idx: usize,
+    axis: usize,
+    h: f64,
+) -> Result<f64> {
+    let mut plus = system.clone();
+    add_axis(&mut plus.atoms[atom_idx].position, axis, h);
+    let e_plus = evaluate_energy(&plus, model, electronic)?;
+    let mut minus = system.clone();
+    add_axis(&mut minus.atoms[atom_idx].position, axis, -h);
+    let e_minus = evaluate_energy(&minus, model, electronic)?;
+    Ok((e_plus - e_minus) / (2.0 * h))
+}
+
+fn evaluate_energy(
+    system: &PeriodicSystem,
+    model: &Gfn2PbcModel,
+    electronic: &ElectronicOptions,
+) -> Result<f64> {
+    let result = gfn2_rs::run_electronic_core(system, model, electronic.clone())?;
+    Ok(result.total_energy)
+}
+
+fn electronic_options(cli: &Cli) -> ElectronicOptions {
+    let mut opts = ElectronicOptions::default();
+    opts.charge = cli.charge;
+    opts.unpaired_electrons = Some(cli.uhf);
+    opts.max_scf = cli.max_scf.max(200);
+    opts.charge_tolerance = cli.scf_tol.min(1.0e-10);
+    opts.mixing = cli.mix;
+    opts.nprim = AUTO_NPRIM;
+    opts.allow_native_d4_reference = true;
+    opts.enable_d4 = cli.d4;
+    opts.enable_d4_atm = cli.d4_atm;
+    opts.enable_aes_scf = cli.aes;
+    opts.enable_cn_hamiltonian = cli.cn_hamiltonian;
+    // A 1x1x1 mesh is the Gamma point; route it through the molecular/Gamma path.
+    opts.kpoint_grid = match cli.kpoint_grid {
+        Some([1, 1, 1]) => None,
+        other => other,
+    };
+    opts.kpoint_shifted = cli.kpoint_shifted;
+    opts
+}
+
+fn add_axis(v: &mut Vec3, axis: usize, delta: f64) {
+    match axis {
+        0 => v.x += delta,
+        1 => v.y += delta,
+        2 => v.z += delta,
+        _ => unreachable!(),
+    }
+}
+
+fn axis_value(v: Vec3, axis: usize) -> f64 {
+    match axis {
+        0 => v.x,
+        1 => v.y,
+        2 => v.z,
+        _ => unreachable!(),
+    }
+}
+
+fn axis_name(axis: usize) -> &'static str {
+    match axis {
+        0 => "x",
+        1 => "y",
+        2 => "z",
+        _ => unreachable!(),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Cli {
+    param_path: String,
+    xyz_path: String,
+    out_path: String,
+    angstrom: bool,
+    fd_step: f64,
+    charge: f64,
+    uhf: usize,
+    charged_pbc: ChargedCellTreatment,
+    max_scf: usize,
+    scf_tol: f64,
+    mix: f64,
+    d4: bool,
+    d4_atm: bool,
+    aes: bool,
+    cn_hamiltonian: bool,
+    kpoint_grid: Option<[usize; 3]>,
+    kpoint_shifted: bool,
+    fd_workers: usize,
+    fd_components: Option<Vec<usize>>,
+    aes_components: Option<String>,
+    aes_real_components: Option<String>,
+    aes_recip_components: Option<String>,
+    aes_damping_components: Option<String>,
+    disable_aes_real: bool,
+    disable_aes_recip: bool,
+    disable_aes_damping: bool,
+    disable_aes_surface: bool,
+    disable_aes_self: bool,
+    disable_aes_onsite: bool,
+}
+
+impl Cli {
+    fn parse(args: Vec<String>) -> Result<Self> {
+        let mut cli = Self {
+            param_path: String::new(),
+            xyz_path: "examples/water_dimer_distorted.xyz".to_string(),
+            out_path: "results/water_dimer_gradient_check.tsv".to_string(),
+            angstrom: true,
+            fd_step: 1.0e-3,
+            charge: 0.0,
+            uhf: 0,
+            charged_pbc: ChargedCellTreatment::Reject,
+            max_scf: 200,
+            scf_tol: 1.0e-10,
+            mix: 0.35,
+            d4: true,
+            d4_atm: true,
+            aes: true,
+            cn_hamiltonian: true,
+            kpoint_grid: None,
+            kpoint_shifted: false,
+            fd_workers: 1,
+            fd_components: None,
+            aes_components: None,
+            aes_real_components: None,
+            aes_recip_components: None,
+            aes_damping_components: None,
+            disable_aes_real: false,
+            disable_aes_recip: false,
+            disable_aes_damping: false,
+            disable_aes_surface: false,
+            disable_aes_self: false,
+            disable_aes_onsite: false,
+        };
+        let mut i = 0usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--param" => {
+                    i += 1;
+                    cli.param_path = take_arg(&args, i, "--param")?;
+                }
+                "--xyz" => {
+                    i += 1;
+                    cli.xyz_path = take_arg(&args, i, "--xyz")?;
+                }
+                "--out" => {
+                    i += 1;
+                    cli.out_path = take_arg(&args, i, "--out")?;
+                }
+                "--fd-step" => {
+                    i += 1;
+                    cli.fd_step = parse_f64(&take_arg(&args, i, "--fd-step")?, "--fd-step")?;
+                }
+                "--angstrom" => cli.angstrom = true,
+                "--bohr" => cli.angstrom = false,
+                "--charge" | "--chrg" | "-c" => {
+                    i += 1;
+                    cli.charge = parse_f64(&take_arg(&args, i, "--charge")?, "--charge")?;
+                }
+                "--uhf" | "-u" => {
+                    i += 1;
+                    cli.uhf = parse_usize(&take_arg(&args, i, "--uhf")?, "--uhf")?;
+                }
+                "--charged-pbc" => {
+                    i += 1;
+                    cli.charged_pbc = parse_charged_pbc(&take_arg(&args, i, "--charged-pbc")?)?;
+                }
+                "--kgrid" => {
+                    i += 1;
+                    let nx = take_arg(&args, i, "--kgrid nx")?;
+                    let ny = take_arg(&args, i + 1, "--kgrid ny")?;
+                    let nz = take_arg(&args, i + 2, "--kgrid nz")?;
+                    cli.kpoint_grid = Some([
+                        parse_usize(&nx, "--kgrid nx")?,
+                        parse_usize(&ny, "--kgrid ny")?,
+                        parse_usize(&nz, "--kgrid nz")?,
+                    ]);
+                    i += 2;
+                }
+                "--shifted-k" => cli.kpoint_shifted = true,
+                "--max-scf" => {
+                    i += 1;
+                    cli.max_scf = parse_usize(&take_arg(&args, i, "--max-scf")?, "--max-scf")?;
+                }
+                "--scf-tol" => {
+                    i += 1;
+                    cli.scf_tol = parse_f64(&take_arg(&args, i, "--scf-tol")?, "--scf-tol")?;
+                }
+                "--mix" => {
+                    i += 1;
+                    cli.mix = parse_f64(&take_arg(&args, i, "--mix")?, "--mix")?;
+                }
+                "--fd-workers" => {
+                    i += 1;
+                    cli.fd_workers =
+                        parse_usize(&take_arg(&args, i, "--fd-workers")?, "--fd-workers")?.max(1);
+                }
+                "--fd-components" => {
+                    i += 1;
+                    cli.fd_components =
+                        Some(parse_components(&take_arg(&args, i, "--fd-components")?)?);
+                }
+                "--aes-components" => {
+                    i += 1;
+                    cli.aes_components = Some(take_arg(&args, i, "--aes-components")?);
+                }
+                "--aes-real-components" => {
+                    i += 1;
+                    cli.aes_real_components = Some(take_arg(&args, i, "--aes-real-components")?);
+                }
+                "--aes-recip-components" | "--aes-reciprocal-components" => {
+                    i += 1;
+                    cli.aes_recip_components = Some(take_arg(&args, i, "--aes-recip-components")?);
+                }
+                "--aes-damping-components" => {
+                    i += 1;
+                    cli.aes_damping_components =
+                        Some(take_arg(&args, i, "--aes-damping-components")?);
+                }
+                "--disable-aes-real" => cli.disable_aes_real = true,
+                "--disable-aes-recip" | "--disable-aes-reciprocal" => cli.disable_aes_recip = true,
+                "--disable-aes-damping" => cli.disable_aes_damping = true,
+                "--disable-aes-surface" => cli.disable_aes_surface = true,
+                "--disable-aes-self" => cli.disable_aes_self = true,
+                "--disable-aes-onsite" | "--disable-aes-axc" => cli.disable_aes_onsite = true,
+                "--no-d4" => cli.d4 = false,
+                "--no-d4-atm" => cli.d4_atm = false,
+                "--no-aes" | "--no-aes-scf" => cli.aes = false,
+                "--no-cn-hamiltonian" => cli.cn_hamiltonian = false,
+                "-h" | "--help" => {
+                    print_usage();
+                    std::process::exit(0);
+                }
+                other => {
+                    return Err(Gfn2Error::InvalidInput(format!(
+                        "unknown argument: {other}"
+                    )))
+                }
+            }
+            i += 1;
+        }
+        if cli.fd_step <= 0.0 {
+            return Err(Gfn2Error::InvalidInput(
+                "fd-step must be positive".to_string(),
+            ));
+        }
+        Ok(cli)
+    }
+
+    fn apply_aes_diagnostics(&self) {
+        if let Some(spec) = &self.aes_components {
+            env::set_var("GFN2_AES_COMPONENTS", spec);
+        }
+        if let Some(spec) = &self.aes_real_components {
+            env::set_var("GFN2_AES_REAL_COMPONENTS", spec);
+        }
+        if let Some(spec) = &self.aes_recip_components {
+            env::set_var("GFN2_AES_RECIP_COMPONENTS", spec);
+            env::set_var("GFN2_AES_RECIPROCAL_COMPONENTS", spec);
+        }
+        if let Some(spec) = &self.aes_damping_components {
+            env::set_var("GFN2_AES_DAMPING_COMPONENTS", spec);
+        }
+        if self.disable_aes_real {
+            env::set_var("GFN2_AES_DISABLE_REAL", "1");
+        }
+        if self.disable_aes_recip {
+            env::set_var("GFN2_AES_DISABLE_RECIP", "1");
+            env::set_var("GFN2_AES_DISABLE_RECIPROCAL", "1");
+        }
+        if self.disable_aes_damping {
+            env::set_var("GFN2_AES_DISABLE_DAMPING", "1");
+        }
+        if self.disable_aes_surface {
+            env::set_var("GFN2_AES_DISABLE_SURFACE", "1");
+        }
+        if self.disable_aes_self {
+            env::set_var("GFN2_AES_DISABLE_SELF", "1");
+        }
+        if self.disable_aes_onsite {
+            env::set_var("GFN2_AES_DISABLE_ONSITE", "1");
+            env::set_var("GFN2_AES_DISABLE_AXC", "1");
+        }
+    }
+}
+
+fn take_arg(args: &[String], idx: usize, flag: &str) -> Result<String> {
+    args.get(idx)
+        .cloned()
+        .ok_or_else(|| Gfn2Error::InvalidInput(format!("{flag} needs a value")))
+}
+
+fn parse_f64(s: &str, flag: &str) -> Result<f64> {
+    s.parse::<f64>()
+        .map_err(|_| Gfn2Error::InvalidInput(format!("{flag} must be a number")))
+}
+
+fn parse_usize(s: &str, flag: &str) -> Result<usize> {
+    s.parse::<usize>()
+        .map_err(|_| Gfn2Error::InvalidInput(format!("{flag} must be a non-negative integer")))
+}
+
+fn parse_charged_pbc(s: &str) -> Result<ChargedCellTreatment> {
+    match s.to_ascii_lowercase().as_str() {
+        "reject" | "error" | "neutral-only" => Ok(ChargedCellTreatment::Reject),
+        "background" | "neutralizing-background" | "uniform-background" => {
+            Ok(ChargedCellTreatment::UniformNeutralizingBackground)
+        }
+        other => Err(Gfn2Error::InvalidInput(format!(
+            "--charged-pbc must be reject or background, got {other}"
+        ))),
+    }
+}
+
+fn parse_components(spec: &str) -> Result<Vec<usize>> {
+    let mut out = Vec::new();
+    for raw in spec.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if token.len() < 2 {
+            return Err(Gfn2Error::InvalidInput(format!(
+                "invalid component '{token}', expected e.g. 1x or 6y"
+            )));
+        }
+        let (num, axis_str) = token.split_at(token.len() - 1);
+        let atom = parse_usize(num, "--fd-components")?;
+        if atom == 0 {
+            return Err(Gfn2Error::InvalidInput(
+                "fd component atom indices are 1-based".to_string(),
+            ));
+        }
+        let axis = match axis_str {
+            "x" | "X" => 0,
+            "y" | "Y" => 1,
+            "z" | "Z" => 2,
+            _ => {
+                return Err(Gfn2Error::InvalidInput(format!(
+                    "invalid axis in component '{token}', expected x/y/z"
+                )))
+            }
+        };
+        out.push((atom - 1) * 3 + axis);
+    }
+    if out.is_empty() {
+        return Err(Gfn2Error::InvalidInput(
+            "--fd-components did not contain any components".to_string(),
+        ));
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+fn print_usage() {
+    eprintln!(
+        "gradient_check [--param FILE] [--xyz FILE] [--out FILE] [--charge Q] [--uhf N] [--charged-pbc reject|background] [--fd-step H] [--fd-workers N] [--fd-components 1x,4y]\n\
+         if --param is omitted, {GFN2_PARAM_ENV} is used\n\
+         compares native analytical gradient components against central finite differences; AES diagnostics: --aes-components, --aes-real-components, --aes-recip-components, --aes-damping-components"
+    );
+}
