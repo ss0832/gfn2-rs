@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 extern crate gfn2_rs_core as gfn2_rs;
-use gfn2_rs::{
-    resolve_param_path, validate_h_to_rn_coverage, Gfn2Error, Gfn2Parameters, Result,
-    GFN2_PARAM_ENV,
-};
+use gfn2_rs::{validate_h_to_rn_coverage, Gfn2Error, Gfn2Parameters, Result, GFN2_PARAM_ENV};
 
 fn main() {
     if let Err(err) = run() {
@@ -26,7 +23,9 @@ fn run() -> Result<()> {
             "--verbose" | "-v" => verbose = true,
             "--help" | "-h" => {
                 println!("Usage: gfn2_check_elements [--param FILE] [--verbose]");
-                println!("If --param is omitted, {GFN2_PARAM_ENV} is used.");
+                println!(
+                    "If --param is omitted, {GFN2_PARAM_ENV} is used; if that is unset too, the bundled param_gfn2-xtb.txt is used."
+                );
                 println!("Checks native GFN2-xTB element coverage from H/Z=1 through Rn/Z=86.");
                 return Ok(());
             }
@@ -38,8 +37,8 @@ fn run() -> Result<()> {
         }
     }
 
-    let param_path = resolve_param_path((!param_path.is_empty()).then_some(param_path.as_str()))?;
-    let params = Gfn2Parameters::from_file(&param_path)?;
+    let param_arg = (!param_path.is_empty()).then_some(param_path.as_str());
+    let params = Gfn2Parameters::load(param_arg)?;
     let report = validate_h_to_rn_coverage(&params)?;
     println!(
         "element_coverage ok min_Z={} max_Z={} count={} shells={} aos_for_neutral_atom_set={}",

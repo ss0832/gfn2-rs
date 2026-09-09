@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::basis::BasisSet;
-use crate::data_tables::{atomic_radius_bohr, pauling_en};
 use crate::error::{Gfn2Error, Result};
 use crate::integrals::{contracted_pair, contracted_pair_bound};
 use crate::lattice::ImageOffset;
 use crate::linalg::{lowdin_solve_generalized, matrix_vector_product, EigenDecomposition, Matrix};
 use crate::math::Vec3;
 use crate::pairlist::for_each_directed_short_range_pair;
-use crate::params::{AngularMomentum, Gfn2Parameters};
+use crate::params::Gfn2Parameters;
 use crate::system::PeriodicSystem;
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -550,7 +549,9 @@ fn h0_pair(
     }
     let k = h0_scaling(
         params,
+        smu.atom_index,
         smu.z,
+        snu.atom_index,
         snu.z,
         smu.angular,
         snu.angular,
@@ -559,6 +560,7 @@ fn h0_pair(
     )?;
     let zeta_scale = slater_exponent_scale(smu.slater, snu.slater);
     let poly = shell_poly_factor(
+        params,
         system,
         smu.atom_index,
         snu.atom_index,
@@ -571,52 +573,8 @@ fn h0_pair(
     Ok(0.5 * k * (basis.aos[mu].hdiag_ha + basis.aos[nu].hdiag_ha) * zeta_scale * poly * overlap)
 }
 
-fn h0_scaling(
-    params: &Gfn2Parameters,
-    za: u8,
-    zb: u8,
-    la: AngularMomentum,
-    lb: AngularMomentum,
-    val_a: bool,
-    val_b: bool,
-) -> Result<f64> {
-    let kdiff = params.required_global("kdiff")?;
-    Ok(match (val_a, val_b) {
-        (true, true) => {
-            let base = valence_k_scale(params, la, lb)?;
-            let den = (pauling_en(za)? - pauling_en(zb)?).powi(2);
-            let en_scale = 0.01 * params.required_global("enscale")?;
-            let en_scale4 = params.global("enscale4", 0.0);
-            base * (1.0 + en_scale * den * (1.0 + en_scale4 * den)) * params.pair_scaling(za, zb)
-        }
-        (false, false) => kdiff,
-        (false, true) => 0.5 * (valence_k_scale(params, lb, lb)? + kdiff),
-        (true, false) => 0.5 * (valence_k_scale(params, la, la)? + kdiff),
-    })
-}
-
-fn valence_k_scale(
-    params: &Gfn2Parameters,
-    la: AngularMomentum,
-    lb: AngularMomentum,
-) -> Result<f64> {
-    use AngularMomentum::*;
-    Ok(match (la, lb) {
-        (S, D) | (D, S) => params.required_global("ksd")?,
-        (P, D) | (D, P) => params.required_global("kpd")?,
-        _ => 0.5 * (angular_k(params, la)? + angular_k(params, lb)?),
-    })
-}
-
-fn angular_k(params: &Gfn2Parameters, l: AngularMomentum) -> Result<f64> {
-    match l {
-        AngularMomentum::S => params.required_global("ks"),
-        AngularMomentum::P => params.required_global("kp"),
-        AngularMomentum::D | AngularMomentum::F | AngularMomentum::G => {
-            params.required_global("kd")
-        }
-    }
-}
+// Shared with every other path (carries the NN-xTB per-atom EN overlay).
+use crate::electronic::h0_scaling;
 
 fn slater_exponent_scale(za: f64, zb: f64) -> f64 {
     let denom = za + zb;
@@ -626,7 +584,9 @@ fn slater_exponent_scale(za: f64, zb: f64) -> f64 {
     (2.0 * (za * zb).sqrt() / denom).powf(H0_WEXP)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shell_poly_factor(
+    params: &crate::params::Gfn2Parameters,
     system: &PeriodicSystem,
     ai: usize,
     aj: usize,
@@ -651,7 +611,8 @@ fn shell_poly_factor(
     if r <= 1.0e-12 {
         return Ok(1.0);
     }
-    let rr = atomic_radius_bohr(zi)? + atomic_radius_bohr(zj)?;
+    // Per-atom `atom.arad` overlay when installed, else the table.
+    let rr = params.poly_radius_for_atom(ai, zi)? + params.poly_radius_for_atom(aj, zj)?;
     let scaled = (r / rr).max(0.0).sqrt();
     Ok((1.0 + 0.01 * ipoly * scaled) * (1.0 + 0.01 * jpoly * scaled))
 }
@@ -663,12 +624,39 @@ fn bloch_phase(kpoint: KPoint, offset: ImageOffset) -> f64 {
             + kpoint.fractional[2] * offset.n[2] as f64)
 }
 
+/// Mesh coordinate `i` of `n` along one axis, folded into `[-1/2, 1/2)`.
+///
+/// The default (`shifted == false`) is the GAMMA-CENTRED mesh `i/n`. Every
+/// coordinate is a multiple of `1/n` for every `n`, which is what makes the
+/// mesh closed under the point group of ANY lattice, and what makes it the
+/// fold of an `n1 x n2 x n3` supercell's Gamma point.
+///
+/// The previous default was `i/n - 1/2`. That is the same SET for even `n`,
+/// but for odd `n` it is not: `n = 3` gave `{-1/2, -1/6, 1/6}`, which is not a
+/// subset of `(1/3)Z`. For a lattice whose point group mixes the primitive
+/// reciprocal axes - fcc is the everyday case - such a mesh is not closed
+/// under the point group, and the symmetry it breaks is visible in the
+/// answers: a cubic crystal came out with its triply degenerate optical
+/// phonons split. `the_default_mesh_is_closed_under_the_fcc_point_group` pins
+/// the property, and `the_old_default_was_not_closed_for_odd_meshes` keeps a
+/// record of what it is protecting against.
+///
+/// With `shifted == true` this is the textbook Monkhorst-Pack prescription
+/// `(2r - n - 1)/(2n)`, which offsets the mesh by half a step for even `n` and
+/// coincides with the Gamma-centred mesh for odd `n`.
 fn mp_coord(i: usize, n: usize, shifted: bool) -> f64 {
     if n == 1 {
         return 0.0;
     }
-    let shift = if shifted { 0.5 } else { 0.0 };
-    (i as f64 + shift) / n as f64 - 0.5
+    if shifted {
+        return (i as f64 + 0.5) / n as f64 - 0.5;
+    }
+    let u = i as f64 / n as f64;
+    if u >= 0.5 {
+        u - 1.0
+    } else {
+        u
+    }
 }
 
 fn realify_hermitian(re: &Matrix, im: &Matrix) -> Result<Matrix> {
@@ -688,4 +676,174 @@ fn realify_hermitian(re: &Matrix, im: &Matrix) -> Result<Matrix> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod mesh_tests {
+    use super::*;
+    use crate::lattice::Lattice;
+    use crate::math::Mat3;
+
+    /// The face-centred cubic primitive cell, whose point group mixes all
+    /// three primitive reciprocal axes. That mixing is what makes a mesh's
+    /// closure a real constraint rather than a formality.
+    fn fcc(a: f64) -> Lattice {
+        Lattice::new(
+            Mat3::from_columns(
+                Vec3::new(0.0, a / 2.0, a / 2.0),
+                Vec3::new(a / 2.0, 0.0, a / 2.0),
+                Vec3::new(a / 2.0, a / 2.0, 0.0),
+            ),
+            [true, true, true],
+        )
+        .expect("fcc cell is non-singular")
+    }
+
+    /// Fractional reciprocal coordinates of `f` after the Cartesian rotation
+    /// `r`: build the Cartesian wavevector, rotate it, and project back onto
+    /// the direct lattice vectors.
+    fn rotated_fractional(lattice: &Lattice, f: [f64; 3], r: [[f64; 3]; 3]) -> [f64; 3] {
+        let b = lattice.reciprocal_vectors_2pi();
+        let k = b[0] * f[0] + b[1] * f[1] + b[2] * f[2];
+        let ka = k.to_array();
+        let rotated = Vec3::new(
+            r[0][0] * ka[0] + r[0][1] * ka[1] + r[0][2] * ka[2],
+            r[1][0] * ka[0] + r[1][1] * ka[1] + r[1][2] * ka[2],
+            r[2][0] * ka[0] + r[2][1] * ka[1] + r[2][2] * ka[2],
+        );
+        let two_pi = 2.0 * PI;
+        [
+            rotated.dot(lattice.cell.col[0]) / two_pi,
+            rotated.dot(lattice.cell.col[1]) / two_pi,
+            rotated.dot(lattice.cell.col[2]) / two_pi,
+        ]
+    }
+
+    fn contains_modulo_one(mesh: &[KPoint], f: [f64; 3]) -> bool {
+        mesh.iter().any(|kp| {
+            (0..3).all(|c| {
+                let d = f[c] - kp.fractional[c];
+                (d - d.round()).abs() < 1.0e-9
+            })
+        })
+    }
+
+    /// A 90 degree rotation about z and a 3-fold about [111]: between them
+    /// they generate enough of the cubic group to expose any axis mixing.
+    fn cubic_generators() -> [[[f64; 3]; 3]; 2] {
+        [
+            [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        ]
+    }
+
+    #[test]
+    fn the_default_mesh_is_gamma_centred_for_every_n() {
+        for n in 1..=8_usize {
+            let mesh = KPointGrid::monkhorst_pack([n, n, n], false).expect("mesh");
+            assert_eq!(mesh.len(), n * n * n);
+            assert!(
+                mesh.iter()
+                    .any(|kp| kp.fractional.iter().all(|c| c.abs() < 1.0e-12)),
+                "n = {n}: the mesh does not contain Gamma"
+            );
+            for kp in &mesh {
+                for c in kp.fractional {
+                    let m = c * n as f64;
+                    assert!(
+                        (m - m.round()).abs() < 1.0e-9,
+                        "n = {n}: coordinate {c} is not a multiple of 1/n"
+                    );
+                    assert!((-0.5..0.5).contains(&c), "n = {n}: {c} is outside [-1/2, 1/2)");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_default_mesh_is_closed_under_the_fcc_point_group() {
+        // The property the phonon spectrum of a cubic crystal depends on: if
+        // the sampled set is not mapped onto itself, the sampled energy is not
+        // cubic, and degenerate modes come out split.
+        let lattice = fcc(6.74);
+        for n in 1..=6_usize {
+            let mesh = KPointGrid::monkhorst_pack([n, n, n], false).expect("mesh");
+            for r in cubic_generators() {
+                for kp in &mesh {
+                    let image = rotated_fractional(&lattice, kp.fractional, r);
+                    assert!(
+                        contains_modulo_one(&mesh, image),
+                        "n = {n}: {:?} leaves the mesh under a cubic rotation",
+                        kp.fractional
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_old_default_was_not_closed_for_odd_meshes() {
+        // Kept as the record of the defect: `i/n - 1/2` is fine for even `n`
+        // and broken for odd `n`, which is why the fix could leave every even
+        // mesh alone.
+        let lattice = fcc(6.74);
+        let old = |i: usize, n: usize| i as f64 / n as f64 - 0.5;
+        for n in 2..=6_usize {
+            let mesh: Vec<KPoint> = (0..n)
+                .flat_map(|i| {
+                    (0..n).flat_map(move |j| {
+                        (0..n).map(move |k| KPoint {
+                            fractional: [old(i, n), old(j, n), old(k, n)],
+                            weight: 1.0 / (n * n * n) as f64,
+                        })
+                    })
+                })
+                .collect();
+            let closed = cubic_generators().iter().all(|r| {
+                mesh.iter()
+                    .all(|kp| contains_modulo_one(&mesh, rotated_fractional(&lattice, kp.fractional, *r)))
+            });
+            assert_eq!(
+                closed,
+                n % 2 == 0,
+                "n = {n}: the old mesh's closure was expected to hold only for even n"
+            );
+        }
+    }
+
+    #[test]
+    fn even_meshes_are_the_same_set_as_before_the_fix() {
+        // The fix had to leave every even mesh alone, because those were
+        // already the Gamma-centred set under a different enumeration order.
+        for n in [2_usize, 4, 6, 8] {
+            let mesh = KPointGrid::monkhorst_pack([n, 1, 1], false).expect("mesh");
+            let mut got: Vec<f64> = mesh.iter().map(|kp| kp.fractional[0]).collect();
+            let mut want: Vec<f64> = (0..n).map(|i| i as f64 / n as f64 - 0.5).collect();
+            got.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
+            want.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
+            for (g, w) in got.iter().zip(want.iter()) {
+                assert!((g - w).abs() < 1.0e-15, "n = {n}: {got:?} vs {want:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_shifted_mesh_is_the_textbook_monkhorst_pack() {
+        // u_r = (2r - n - 1)/(2n), r = 1..n.
+        for n in 1..=6_usize {
+            let mesh = KPointGrid::monkhorst_pack([n, 1, 1], true).expect("mesh");
+            for (i, kp) in mesh.iter().enumerate() {
+                let want = if n == 1 {
+                    0.0
+                } else {
+                    (2.0 * (i as f64 + 1.0) - n as f64 - 1.0) / (2.0 * n as f64)
+                };
+                assert!(
+                    (kp.fractional[0] - want).abs() < 1.0e-15,
+                    "n = {n}, i = {i}: {} vs {want}",
+                    kp.fractional[0]
+                );
+            }
+        }
+    }
 }

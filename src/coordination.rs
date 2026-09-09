@@ -74,9 +74,71 @@ pub fn coordination_numbers_with_options(
     Ok(coordination_with_derivatives(system, options)?.cn)
 }
 
+/// Per-atom GFN2 coordination-counting radii for one geometry: the NN-xTB
+/// per-atom overlay values when installed (learnable `atom.rcov`), else the
+/// D3 covalent radii table — bit-identically. Every GFN2 CN consumer that has
+/// a parameter set in scope should build its radii through this helper and use
+/// the `*_with_radii` builders below, so the learnable radius reaches the CN
+/// values and every geometry-derivative jet consistently. The D4 covCN keeps
+/// its own frozen radii on purpose (its reference weights are parametrized
+/// against them).
+pub fn cn_radii_for_system(
+    params: &crate::params::Gfn2Parameters,
+    system: &PeriodicSystem,
+) -> Result<Vec<f64>> {
+    system
+        .atoms
+        .iter()
+        .enumerate()
+        .map(|(i, atom)| params.cn_radius_for_atom(i, atom.z))
+        .collect()
+}
+
+/// [`coordination_numbers`] with caller-supplied per-atom counting radii
+/// (see [`cn_radii_for_system`]).
+pub fn coordination_numbers_with_radii(
+    system: &PeriodicSystem,
+    cutoff: f64,
+    radii: &[f64],
+) -> Result<Vec<f64>> {
+    coordination_numbers_with_options_and_radii(
+        system,
+        CoordinationOptions {
+            cutoff,
+            ..CoordinationOptions::default()
+        },
+        radii,
+    )
+}
+
+/// [`coordination_numbers_with_options`] with caller-supplied per-atom
+/// counting radii (see [`cn_radii_for_system`]).
+pub fn coordination_numbers_with_options_and_radii(
+    system: &PeriodicSystem,
+    options: CoordinationOptions,
+    radii: &[f64],
+) -> Result<Vec<f64>> {
+    Ok(coordination_with_derivatives_and_radii(system, options, radii)?.cn)
+}
+
 pub fn coordination_with_derivatives(
     system: &PeriodicSystem,
     options: CoordinationOptions,
+) -> Result<CoordinationDerivatives> {
+    let radii = system
+        .atoms
+        .iter()
+        .map(|atom| covalent_radius_d3_bohr(atom.z))
+        .collect::<Result<Vec<_>>>()?;
+    coordination_with_derivatives_and_radii(system, options, &radii)
+}
+
+/// [`coordination_with_derivatives`] with caller-supplied per-atom counting
+/// radii (see [`cn_radii_for_system`]).
+pub fn coordination_with_derivatives_and_radii(
+    system: &PeriodicSystem,
+    options: CoordinationOptions,
+    radii: &[f64],
 ) -> Result<CoordinationDerivatives> {
     let _profile = crate::profile::scope("coordination.dexp_with_derivatives");
     let no_cutoff_molecule =
@@ -89,6 +151,13 @@ pub fn coordination_with_derivatives(
             "coordination steepness must be positive".to_string(),
         ));
     }
+    if radii.len() != system.atoms.len() {
+        return Err(Gfn2Error::InvalidInput(format!(
+            "coordination radii for {} atoms supplied to a {}-atom system",
+            radii.len(),
+            system.atoms.len()
+        )));
+    }
     let switch = if no_cutoff_molecule {
         None
     } else {
@@ -98,11 +167,6 @@ pub fn coordination_with_derivatives(
         )?)
     };
     let nat = system.atoms.len();
-    let radii = system
-        .atoms
-        .iter()
-        .map(|atom| covalent_radius_d3_bohr(atom.z))
-        .collect::<Result<Vec<_>>>()?;
     let mut cn = vec![0.0; nat];
     let mut pairs = Vec::new();
     for_each_unique_short_range_pair(system, options.cutoff, |pair| {
@@ -165,6 +229,206 @@ pub(crate) fn dexp_count_value_derivative(r: f64, rc: f64) -> (f64, f64) {
     let (a, da_dr) = exp_count_value_derivative(DEXP_KA, r, rc);
     let (b, db_dr) = exp_count_value_derivative(DEXP_KB, r, rc + DEXP_R_SHIFT_BOHR);
     (a * b, da_dr * b + a * db_dr)
+}
+
+/// One `exp` counting factor with its first AND second radial derivative:
+/// `(c, dc/dr, d2c/dr2)`.
+///
+/// `c = 1/(1 + e^u)`, `u = -k (r0/r - 1)`, so `du/dr = k r0 / r^2`,
+/// `d2u/dr2 = -2 k r0 / r^3`, `dc/du = -c(1-c)` and `d2c/du2 = (1-2c) c(1-c)`.
+/// Outside the exponent clamp the factor is saturated and both derivatives
+/// vanish, matching [`exp_count_value_derivative`].
+fn exp_count_value_derivatives2(k: f64, r: f64, r0: f64) -> (f64, f64, f64) {
+    let raw = -k * (r0 / r - 1.0);
+    let arg = raw.clamp(-80.0, 80.0);
+    let expterm = arg.exp();
+    let c = 1.0 / (1.0 + expterm);
+    if !(-80.0..=80.0).contains(&raw) {
+        return (c, 0.0, 0.0);
+    }
+    let c1 = c * (1.0 - c);
+    let dc_du = -c1;
+    let d2c_du2 = (1.0 - 2.0 * c) * c1;
+    let du_dr = k * r0 / (r * r);
+    let d2u_dr2 = -2.0 * k * r0 / (r * r * r);
+    (
+        c,
+        dc_du * du_dr,
+        d2c_du2 * du_dr * du_dr + dc_du * d2u_dr2,
+    )
+}
+
+/// The GFN2 `dexp` counting function with its first and second RADIAL
+/// derivatives: `(f, df/dr, d2f/dr2)`.
+///
+/// `f` is the product of the two logistics [`dexp_count_value_derivative`]
+/// multiplies, so the second derivative is the product rule
+/// `a'' b + 2 a' b' + a b''`. Used by the wavevector-resolved (`q != 0`)
+/// force-constant assembly in `dfpt`, whose coordination-number chain needs
+/// the pair Hessian at every neighbour SITE rather than the lattice-periodic
+/// `Jet2` the `q = 0` Hessian differentiates.
+pub(crate) fn dexp_count_value_derivatives2(r: f64, rc: f64) -> (f64, f64, f64) {
+    let (a, a1, a2) = exp_count_value_derivatives2(DEXP_KA, r, rc);
+    let (b, b1, b2) = exp_count_value_derivatives2(DEXP_KB, r, rc + DEXP_R_SHIFT_BOHR);
+    (a * b, a1 * b + a * b1, a2 * b + 2.0 * a1 * b1 + a * b2)
+}
+
+/// One `exp` counting factor with derivatives in BOTH of its arguments:
+/// `(c, dc/dr, dc/dr0, d2c/dr dr0)`.
+///
+/// `c = 1/(1 + e^u)`, `u = -k (r0/r - 1)`, so with `c(1-c) = e^u/(1+e^u)^2`
+/// (the form the existing value/derivative routine already uses implicitly):
+///
+/// ```text
+/// dc/du   = -c(1-c)          d2c/du2 = (1-2c) c(1-c)
+/// du/dr   =  k r0 / r^2      du/dr0  = -k/r      d2u/dr dr0 = k/r^2
+/// ```
+///
+/// Outside the exponent clamp the factor is saturated and every derivative is
+/// zero, matching [`exp_count_value_derivative`].
+fn exp_count_radius_jet(k: f64, r: f64, r0: f64) -> ExpCountJet {
+    let raw = -k * (r0 / r - 1.0);
+    let arg = raw.clamp(-80.0, 80.0);
+    let expterm = arg.exp();
+    let c = 1.0 / (1.0 + expterm);
+    if !(-80.0..=80.0).contains(&raw) {
+        return ExpCountJet {
+            c,
+            ..ExpCountJet::default()
+        };
+    }
+    let c1 = c * (1.0 - c);
+    let du_dr = k * r0 / (r * r);
+    let du_dr0 = -k / r;
+    let d2u_dr_dr0 = k / (r * r);
+    let dc_du = -c1;
+    let d2c_du2 = (1.0 - 2.0 * c) * c1;
+    ExpCountJet {
+        c,
+        c_r: dc_du * du_dr,
+        c_r0: dc_du * du_dr0,
+        c_r_r0: d2c_du2 * du_dr * du_dr0 + dc_du * d2u_dr_dr0,
+        // `u` is LINEAR in `r0`, so `d2u/dr0^2 = 0` and only the `d2c/du2`
+        // term survives.
+        c_r0_r0: d2c_du2 * du_dr0 * du_dr0,
+    }
+}
+
+/// One `exp` counting factor's value and derivatives in `(r, r0)`.
+#[derive(Clone, Copy, Default)]
+struct ExpCountJet {
+    c: f64,
+    c_r: f64,
+    c_r0: f64,
+    c_r_r0: f64,
+    c_r0_r0: f64,
+}
+
+/// The GFN2 `dexp` counting function with derivatives in the pair distance and
+/// in the PAIR RADIUS `rc = rcov_i + rcov_j`:
+/// `(f, df/dr, df/drc, d2f/dr drc)`.
+///
+/// `f` is the PRODUCT of two logistics evaluated at DIFFERENT radii, `rc` and
+/// `rc + 2` bohr. That is why the tempting shortcut `d/drc = -(r/rc) d/dr` —
+/// which does hold for a single logistic — is WRONG here: each factor carries
+/// its own `r0`, so the two `(r/r0)` ratios differ and the product rule must be
+/// taken explicitly.
+pub(crate) fn dexp_count_radius_jet(r: f64, rc: f64) -> (f64, f64, f64, f64, f64) {
+    let a = exp_count_radius_jet(DEXP_KA, r, rc);
+    let b = exp_count_radius_jet(DEXP_KB, r, rc + DEXP_R_SHIFT_BOHR);
+    (
+        a.c * b.c,
+        a.c_r * b.c + a.c * b.c_r,
+        a.c_r0 * b.c + a.c * b.c_r0,
+        a.c_r_r0 * b.c + a.c_r0 * b.c_r + a.c_r * b.c_r0 + a.c * b.c_r_r0,
+        a.c_r0_r0 * b.c + 2.0 * a.c_r0 * b.c_r0 + a.c * b.c_r0_r0,
+    )
+}
+
+/// One pair's contribution to the coordination numbers' dependence on the
+/// learnable counting radii (`atom.rcov`).
+#[derive(Clone, Copy, Debug)]
+pub struct CoordinationRadiusPair {
+    pub i: usize,
+    pub j: usize,
+    pub r_ij: Vec3,
+    /// `df/drc` with `rc = rcov_i + rcov_j`. Because `d rc/d rcov_i =
+    /// d rc/d rcov_j = 1`, BOTH atoms of the pair receive this same partial.
+    pub df_drc: f64,
+    /// `d2f/dr drc` — the chain the Cartesian mixed block rides.
+    pub d2f_dr_drc: f64,
+    /// `d2f/drc2`. Since `rc = rcov_i + rcov_j` is linear in both radii with
+    /// unit slope, this ONE number is every second radius partial of the pair:
+    /// `d2f/drcov_i2 = d2f/drcov_i drcov_j = d2f/drcov_j2 = d2f/drc2`. It is
+    /// what the frozen `rcov x rcov` corner of the Eq. 25 band family needs.
+    /// The smooth cutoff carries no radius dependence, so it factors through
+    /// unchanged.
+    pub d2f_drc2: f64,
+}
+
+/// Per-pair derivatives of the GFN2 coordination numbers with respect to the
+/// learnable per-atom counting radii, sharing the cutoff/switch conventions of
+/// [`coordination_with_derivatives_and_radii`].
+///
+/// `CN_A = sum_B f(r_AB, rcov_A + rcov_B)`, so
+/// `dCN_A/d rcov_C = sum_B (df_AB/drc)(delta_AC + delta_BC)`; a consumer that
+/// holds a CN adjoint `g_A = dE/dCN_A` gets
+/// `dE/d rcov_C = sum_{pairs containing C} (g_i + g_j) df/drc`.
+pub fn coordination_radius_derivatives(
+    system: &PeriodicSystem,
+    options: CoordinationOptions,
+    radii: &[f64],
+) -> Result<Vec<CoordinationRadiusPair>> {
+    let _profile = crate::profile::scope("coordination.radius_derivatives");
+    let no_cutoff_molecule =
+        system.lattice.is_none() && (options.cutoff <= 0.0 || !options.cutoff.is_finite());
+    if (options.cutoff <= 0.0 || !options.cutoff.is_finite()) && !no_cutoff_molecule {
+        return Err(Gfn2Error::InvalidInput(
+            "coordination cutoff must be positive for periodic systems".to_string(),
+        ));
+    }
+    if radii.len() != system.atoms.len() {
+        return Err(Gfn2Error::InvalidInput(format!(
+            "coordination radii for {} atoms supplied to a {}-atom system",
+            radii.len(),
+            system.atoms.len()
+        )));
+    }
+    let switch = if no_cutoff_molecule {
+        None
+    } else {
+        Some(SmoothCutoff::new(
+            options.cutoff,
+            options.smooth_width.max(0.0),
+        )?)
+    };
+    let mut pairs = Vec::new();
+    for_each_unique_short_range_pair(system, options.cutoff, |pair| {
+        let rc = radii[pair.i] + radii[pair.j];
+        if rc <= DIST_EPS {
+            return Ok(());
+        }
+        let (_, _, df_drc, d2f_dr_drc, d2f_drc2) = dexp_count_radius_jet(pair.r, rc);
+        let (sw, dsw_dr) = switch
+            .map(|s| s.value_derivative(pair.r))
+            .unwrap_or((1.0, 0.0));
+        if sw <= 0.0 {
+            return Ok(());
+        }
+        // The smooth cutoff multiplies the raw count and carries no radius
+        // dependence of its own, so it factors through both entries.
+        let doubling = if pair.i == pair.j { 2.0 } else { 1.0 };
+        pairs.push(CoordinationRadiusPair {
+            i: pair.i,
+            j: pair.j,
+            r_ij: pair.dr,
+            df_drc: doubling * sw * df_drc,
+            d2f_dr_drc: doubling * (sw * d2f_dr_drc + dsw_dr * df_drc),
+            d2f_drc2: doubling * sw * d2f_drc2,
+        });
+        Ok(())
+    })?;
+    Ok(pairs)
 }
 
 /// Electronegativity damping factor of the DFT-D4 covalent CN counting function.
@@ -292,7 +556,14 @@ mod tests {
         let cn = coordination_numbers(&system, 30.0).unwrap();
         assert_eq!(cn.len(), 2);
         assert!((cn[0] - cn[1]).abs() < 1.0e-14);
-        assert!((cn[0] - 0.822230285055625).abs() < 1.0e-12);
+        // Golden value updated for XTB_LEGACY_ANGSTROM_TO_BOHR in the radii
+        // tables (v0.5.0): xtb converts covalentRadD3 with the legacy Bohr
+        // radius, and the oracle CN test pins the periodic reference.
+        assert!(
+            (cn[0] - 0.822230128671679).abs() < 1.0e-12,
+            "cn[0] = {:.15}",
+            cn[0]
+        );
     }
 
     fn hcn_molecule() -> PeriodicSystem {

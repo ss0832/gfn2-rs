@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 extern crate gfn2_rs_core as gfn2_rs;
+use gfn2_rs::hessian::HessianMode;
 use gfn2_rs::multipole::{parse_multipoles_file, AtomicMultipole};
 use gfn2_rs::{
     classical_gradients_stress, classical_hessian, compute_hessian, native_analytic_gradient,
-    resolve_param_path, run_electronic_core, ChargedCellTreatment, ClassicalHessianOptions,
-    D4Options, ElectronicOptions, Gfn2Error, Gfn2Parameters, Gfn2PbcModel, GradientOptions,
+    run_electronic_core, ChargedCellTreatment, ClassicalHessianOptions, D4Options,
+    ElectronicOptions, Gfn2Error, Gfn2Parameters, Gfn2PbcModel, GradientOptions,
     HessianOptions, Matrix, NativeAnalyticGradientOptions, PeriodicDimensionality, PeriodicSystem,
     Result, Vec3, GFN2_PARAM_ENV,
 };
@@ -20,9 +21,8 @@ fn main() {
 fn run() -> Result<()> {
     let _profile_guard = gfn2_rs::profile::report_on_drop();
     let cli = Cli::parse(env::args().skip(1).collect())?;
-    let param_path =
-        resolve_param_path((!cli.param_path.is_empty()).then_some(cli.param_path.as_str()))?;
-    let params = Gfn2Parameters::from_file(&param_path)?;
+    let param_arg = (!cli.param_path.is_empty()).then_some(cli.param_path.as_str());
+    let params = Gfn2Parameters::load(param_arg)?;
     let mut system = PeriodicSystem::from_xyz_file(&cli.xyz_path)?;
     if cli.angstrom {
         system.convert_angstrom_to_bohr();
@@ -64,8 +64,10 @@ fn run() -> Result<()> {
                     include_aes_frozen: cli.relaxed_aes,
                     include_cphf_response: cli.relaxed_cphf,
                     include_direct_pulay: cli.relaxed_direct_pulay,
+                    mode: cli.hessian_mode,
                     finite_difference_step: cli.step,
                     electronic_options: Some(electronic_options.clone()),
+                    cphf: cli.cphf_options(),
                 },
             )?
         };
@@ -79,6 +81,8 @@ fn run() -> Result<()> {
         println!("include_aes_frozen {}", cli.relaxed_aes);
         println!("includes_direct_pulay {}", result.includes_direct_pulay);
         println!("includes_cphf_response {}", result.includes_cphf_response);
+        // The strategy that actually ran; see `HessianResult::mode_used`.
+        println!("hessian_mode_used {:?}", result.mode_used);
         println!(
             "acoustic_sum_rule_max_abs {:.12e}",
             max_acoustic_sum(&result.hessian)
@@ -323,7 +327,7 @@ fn fixed_charge_gradient(
     }
     if cli.aes {
         let aes_gradient = match gfn2_rs::periodic_dimensionality(system.lattice.as_ref()) {
-            PeriodicDimensionality::ZeroD | PeriodicDimensionality::OneD => {
+            PeriodicDimensionality::ZeroD | PeriodicDimensionality::OneD { .. } => {
                 gfn2_rs::aes::direct_aes_explicit_gradient(
                     system,
                     &model.params,
@@ -455,11 +459,32 @@ struct Cli {
     relaxed_aes: bool,
     relaxed_direct_pulay: bool,
     relaxed_cphf: bool,
+    hessian_mode: HessianMode,
     charge: f64,
     etemp: f64,
     kpoint_grid: Option<[usize; 3]>,
     kpoint_shifted: bool,
     charged_pbc: ChargedCellTreatment,
+    /// CPHF residual tolerance; `None` keeps [`HESSIAN_CPHF_DEFAULTS`].
+    ///
+    /// Worth having on THIS binary in particular: the relaxed Hessian is
+    /// first order in the CPHF solution error, so a residual that looks
+    /// structural at the default `1e-8` can simply be the iterative solver's
+    /// stopping point. Tightening it is how one tells the two apart, and
+    /// before this flag existed that required editing the source.
+    cphf_tol: Option<f64>,
+    cphf_max_iter: usize,
+}
+
+impl Cli {
+    fn cphf_options(&self) -> gfn2_rs::CphfOptions {
+        gfn2_rs::CphfOptions {
+            tol: self
+                .cphf_tol
+                .unwrap_or(gfn2_rs::hessian::HESSIAN_CPHF_DEFAULTS.tol),
+            max_iter: self.cphf_max_iter,
+        }
+    }
 }
 
 impl Cli {
@@ -484,11 +509,14 @@ impl Cli {
             relaxed_aes: true,
             relaxed_direct_pulay: true,
             relaxed_cphf: true,
+            hessian_mode: HessianMode::Analytic,
             charge: 0.0,
             etemp: 0.0,
             kpoint_grid: None,
             kpoint_shifted: false,
             charged_pbc: ChargedCellTreatment::Reject,
+            cphf_tol: None,
+            cphf_max_iter: gfn2_rs::hessian::HESSIAN_CPHF_DEFAULTS.max_iter,
         };
         let mut i = 0usize;
         while i < args.len() {
@@ -545,6 +573,36 @@ impl Cli {
                     cli.etemp = parse_positive_f64(&take_arg(&args, i, "--etemp")?, "--etemp")?;
                 }
                 "--shifted-k" => cli.kpoint_shifted = true,
+                "--cphf-tol" => {
+                    i += 1;
+                    let raw = args.get(i).ok_or_else(|| {
+                        Gfn2Error::InvalidInput("--cphf-tol needs a value".to_string())
+                    })?;
+                    let value: f64 = raw.parse().map_err(|_| {
+                        Gfn2Error::InvalidInput(format!("invalid --cphf-tol value {raw:?}"))
+                    })?;
+                    if !(value.is_finite() && value > 0.0) {
+                        return Err(Gfn2Error::InvalidInput(
+                            "--cphf-tol must be positive and finite".to_string(),
+                        ));
+                    }
+                    cli.cphf_tol = Some(value);
+                }
+                "--cphf-max-iter" => {
+                    i += 1;
+                    let raw = args.get(i).ok_or_else(|| {
+                        Gfn2Error::InvalidInput("--cphf-max-iter needs a value".to_string())
+                    })?;
+                    let value: usize = raw.parse().map_err(|_| {
+                        Gfn2Error::InvalidInput(format!("invalid --cphf-max-iter value {raw:?}"))
+                    })?;
+                    if value == 0 {
+                        return Err(Gfn2Error::InvalidInput(
+                            "--cphf-max-iter must be positive".to_string(),
+                        ));
+                    }
+                    cli.cphf_max_iter = value;
+                }
                 "--charged-pbc" => {
                     i += 1;
                     cli.charged_pbc =
@@ -593,6 +651,10 @@ impl Cli {
                 }
                 "--no-direct-pulay" => cli.relaxed_direct_pulay = false,
                 "--no-cphf-response" => cli.relaxed_cphf = false,
+                "--hessian-mode" => {
+                    i += 1;
+                    cli.hessian_mode = parse_hessian_mode(&take_arg(&args, i, "--hessian-mode")?)?;
+                }
                 "--no-scc" => cli.scc = false,
                 "-h" | "--help" => {
                     print_usage();
@@ -655,11 +717,27 @@ fn parse_charged_pbc(s: &str) -> Result<ChargedCellTreatment> {
     }
 }
 
+fn parse_hessian_mode(s: &str) -> Result<HessianMode> {
+    match s.to_ascii_lowercase().as_str() {
+        "analytic" => Ok(HessianMode::Analytic),
+        "semi-numerical" => Ok(HessianMode::SemiNumerical),
+        "fd" => Ok(HessianMode::FiniteDifference),
+        other => Err(Gfn2Error::InvalidInput(format!(
+            "--hessian-mode must be analytic, semi-numerical or fd, got {other}"
+        ))),
+    }
+}
+
 fn print_usage() {
     println!(
         "usage: hessian_check [--param FILE] [--xyz FILE] [--charges FILE] [--multipoles FILE] [--angstrom|--bohr] \\
          [--step H] [--tol TOL] [--out TSV] [--analytic-only] [--repulsion-only|--scc-only|--d4-only|--aes-only|--d4|--aes|--no-scc]\n\
          hessian_check --relaxed [--charge Q] [--kgrid NX NY NZ] [--shifted-k] [--charged-pbc reject|background] [--no-fixed-charge] [--no-d4] [--no-aes] [--no-direct-pulay] [--no-cphf-response]\n\
-         If --param is omitted, set {GFN2_PARAM_ENV}."
+  --cphf-tol X --cphf-max-iter N   CPHF response solver controls (default 1e-8, 200).\n\
+  \x20                    The relaxed Hessian is FIRST ORDER in the CPHF solution error, so\n\
+  \x20                    tightening the tolerance is how one tells an iterative stopping\n\
+  \x20                    point from a structural residual.\n\
+         --hessian-mode MODE      relaxed Hessian strategy: analytic (default) | semi-numerical | fd\n\
+         If --param is omitted, {GFN2_PARAM_ENV} is used; if that is unset too, the bundled param_gfn2-xtb.txt is used."
     );
 }

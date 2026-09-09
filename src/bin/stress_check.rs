@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 extern crate gfn2_rs_core as gfn2_rs;
 use gfn2_rs::{
-    native_analytic_gradient, resolve_param_path, run_electronic_core, ChargedCellTreatment,
-    ElectronicOptions, Gfn2Error, Gfn2Parameters, Gfn2PbcModel, Lattice,
-    NativeAnalyticGradientOptions, PeriodicSystem, Result, Vec3, AUTO_NPRIM, GFN2_PARAM_ENV,
+    native_analytic_gradient, run_electronic_core, ChargedCellTreatment, ElectronicOptions,
+    Gfn2Error, Gfn2Parameters, Gfn2PbcModel, Lattice, NativeAnalyticGradientOptions,
+    PeriodicSystem, Result, Vec3, AUTO_NPRIM, GFN2_PARAM_ENV,
 };
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -20,9 +20,8 @@ fn run() -> Result<()> {
     let _profile_guard = gfn2_rs::profile::report_on_drop();
     let cli = Cli::parse(env::args().skip(1).collect())?;
     cli.apply_aes_diagnostics();
-    let param_path =
-        resolve_param_path((!cli.param_path.is_empty()).then_some(cli.param_path.as_str()))?;
-    let params = Gfn2Parameters::from_file(&param_path)?;
+    let param_arg = (!cli.param_path.is_empty()).then_some(cli.param_path.as_str());
+    let params = Gfn2Parameters::load(param_arg)?;
     let mut system = PeriodicSystem::from_xyz_file(&cli.xyz_path)?;
     if cli.angstrom {
         system.convert_angstrom_to_bohr();
@@ -602,8 +601,9 @@ fn stress_component_name(job: usize) -> &'static str {
 
 fn print_usage() {
     eprintln!(
-        "stress_check [--param FILE] [--xyz FILE] [--out FILE] [--charge Q] [--uhf N] [--charged-pbc reject|background] [--fd-step H] [--fd-workers N] [--stress-components xx,xy,zz]\n\
-         if --param is omitted, {GFN2_PARAM_ENV} is used\n\
+        "stress_check [--param FILE] [--xyz FILE] [--out FILE] [--angstrom|--bohr] [--charge Q] [--uhf N] [--charged-pbc reject|background] [--fd-step H] [--fd-workers N] [--stress-components xx,xy,zz]\n\
+         --angstrom (default) converts the xyz coordinates to Bohr; --bohr takes them as Bohr already\n\
+         if --param is omitted, {GFN2_PARAM_ENV} is used; if that is unset too, the bundled param_gfn2-xtb.txt is used\n\
          compares native analytical stress against central finite differences of homogeneous cell strain"
     );
 }

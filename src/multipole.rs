@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::coordination::coordination_numbers;
-use crate::data_tables::{multipole_radius_bohr, multipole_valence_cn};
 use crate::error::{Gfn2Error, Result};
 use crate::ko_ewald::{periodic_dimensionality, PeriodicDimensionality};
 use crate::math::{erfc, Vec3};
@@ -13,8 +11,25 @@ use std::path::Path;
 
 const DIST_EPS: f64 = 1.0e-12;
 const CHARGE_NEUTRAL_EPS: f64 = 1.0e-8;
-const REAL_MUMU_SIGN: f64 = -1.0;
-const QTHETA_COEFF: f64 = -1.0 / 3.0;
+
+// Imported, never re-derived. This module used to keep private copies, and the
+// single `QTHETA_COEFF = -1/3` it defined was used for BOTH the real-space pair
+// kernel and the reciprocal-space structure factor -- correct for the latter,
+// wrong for the former, so the standalone multipole-Ewald tool computed the
+// charge-quadrupole channel with the sign inverted. That is the same defect,
+// in the same constant, that `aes.rs` records having cost a ~9e-3 Eh/bohr^2
+// Hessian bug in `hessian::aes`; nothing was checking this copy.
+// `standalone_multipole_kernel_agrees_with_the_scf_aes_sign` now does.
+//
+// The two spaces genuinely need different signs (Poisson summation flips the
+// charge-quadrupole channel), which is exactly why they get two names here
+// instead of one constant reused.
+use crate::aes::{AES_QTHETA_COEFF, AES_RECIP_QTHETA_SIGN, AES_REAL_MUMU_SIGN as REAL_MUMU_SIGN};
+
+/// Real-space charge-quadrupole coefficient (`+1/3`).
+const QTHETA_COEFF: f64 = AES_QTHETA_COEFF;
+/// Reciprocal-space charge-quadrupole coefficient (`-1/3`).
+const RECIP_QTHETA_COEFF: f64 = AES_RECIP_QTHETA_SIGN * AES_QTHETA_COEFF;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Quadrupole {
@@ -170,7 +185,7 @@ impl MultipoleEwald3D {
         let dim = periodic_dimensionality(Some(lattice));
         if matches!(
             dim,
-            PeriodicDimensionality::ZeroD | PeriodicDimensionality::OneD
+            PeriodicDimensionality::ZeroD | PeriodicDimensionality::OneD { .. }
         ) {
             return Err(Gfn2Error::InvalidInput(
                 "multipole Ewald needs 2D slab or 3D periodicity".to_string(),
@@ -272,7 +287,7 @@ impl MultipoleEwald3D {
                 let kgmu = g.dot(m.dipole);
                 smu += Complex::new(-kgmu * expikr.im, kgmu * expikr.re);
                 let kqk = m.quadrupole.contract_vecs(g, g);
-                sqt += expikr * (QTHETA_COEFF * kqk);
+                sqt += expikr * (RECIP_QTHETA_COEFF * kqk);
             }
             let coeff = (2.0 * PI / lattice.volume())
                 * (-g2 / (4.0 * self.ewald.alpha * self.ewald.alpha)).exp()
@@ -571,8 +586,8 @@ fn aes_onsite_kernel_energy(
         )));
     }
     let mut energy = 0.0;
-    for (atom, m) in system.atoms.iter().zip(multipoles.iter()) {
-        let elem = params.element(atom.z)?;
+    for (i, (atom, m)) in system.atoms.iter().zip(multipoles.iter()).enumerate() {
+        let elem = params.element_for_atom(i, atom.z)?;
         let dipole_kernel = elem.dipole_kernel_model();
         let quadrupole_kernel = elem.quadrupole_kernel_model();
         energy += dipole_kernel * m.dipole.norm2();
@@ -587,7 +602,7 @@ fn quadrupole_metric(q: Quadrupole) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::Quadrupole;
+    use super::{AtomicMultipole, Quadrupole};
 
     #[test]
     fn gfn2_traceless_quadrupole_uses_three_halves_convention() {
@@ -599,6 +614,108 @@ mod tests {
         assert!((q.xz - 10.5).abs() < 1.0e-14);
         assert!((q.yz - 16.5).abs() < 1.0e-14);
         assert!(q.trace().abs() < 1.0e-14);
+    }
+
+    /// The standalone multipole-Ewald tool must agree with the SCF's own AES
+    /// kernel on the charge-quadrupole channel.
+    ///
+    /// Why this test exists: `multipole.rs` keeps PRIVATE copies of two sign
+    /// constants (`REAL_MUMU_SIGN`, `QTHETA_COEFF`) while every other AES
+    /// consumer imports the shared `aes::AES_REAL_MUMU_SIGN` /
+    /// `aes::AES_QTHETA_COEFF`. The private `QTHETA_COEFF` here is `-1/3`; the
+    /// shared one is `+1/3`. A private duplicate of exactly this constant with
+    /// exactly this flipped sign was a real defect once (see the comment above
+    /// `AES_QTHETA_COEFF` in `aes.rs`: it inverted the whole frozen q-theta
+    /// Hessian block, ~9e-3 Eh/bohr^2), and until this test there was nothing
+    /// checking the standalone path at all.
+    ///
+    /// The comparison deliberately avoids Ewald entirely. `MultipoleEnergy`
+    /// splits its sum into real/reciprocal/self/surface parts that the SCF
+    /// path does not expose separately, so comparing totals would measure the
+    /// decomposition rather than the kernel. Instead this drives the
+    /// unscreened real-space pair kernel (`alpha = 0`) against
+    /// `aes::direct_aes_potentials` on the same two-atom MOLECULE, one channel
+    /// at a time. The SCF side is damped and the standalone side is not, but
+    /// the AES damping factors are strictly positive, so damping cannot change
+    /// a sign -- which makes the sign a valid, decomposition-free oracle.
+    #[test]
+    fn standalone_multipole_kernel_agrees_with_the_scf_aes_sign() {
+        use crate::params::Gfn2Parameters;
+        use crate::system::{Atom, PeriodicSystem};
+        use crate::Vec3;
+
+        let p0 = Vec3::new(0.0, 0.0, 0.0);
+        let p1 = Vec3::new(4.0, 0.0, 0.0);
+        let system = PeriodicSystem::new(
+            vec![Atom { z: 8, position: p0 }, Atom { z: 8, position: p1 }],
+            None,
+        );
+        // The pair-vector convention of this module: `real_space_energy` passes
+        // `-pair.dr`, i.e. `r_i - r_j`, with `(a, b) = (i, j)`.
+        let r_ij = p0 - p1;
+
+        // One configuration per AES channel. The kernel has exactly three
+        // (q-mu, mu-mu, q-theta) and NO charge-charge term -- that is the
+        // IES/gamma contribution, not AES -- so each case isolates one.
+        // The dipole needs a component ALONG the separation: `q mu . grad` with
+        // `grad` parallel to `r` vanishes identically for a perpendicular
+        // dipole, which would make the q-mu probe prove nothing.
+        let d = Vec3::new(0.2, 0.3, 0.0);
+        let theta = Quadrupole::new(0.7, 0.0, -0.35, 0.0, 0.0, -0.35);
+        let zero_q = Quadrupole::default();
+        let cases: [(&str, [AtomicMultipole; 2], usize); 3] = [
+            (
+                "q-mu",
+                [
+                    AtomicMultipole::new(0.5, Vec3::zero(), zero_q),
+                    AtomicMultipole::new(-0.5, d, zero_q),
+                ],
+                0,
+            ),
+            (
+                "mu-mu",
+                [
+                    AtomicMultipole::new(0.0, d, zero_q),
+                    AtomicMultipole::new(0.0, d, zero_q),
+                ],
+                1,
+            ),
+            (
+                "q-theta",
+                [
+                    AtomicMultipole::new(0.5, Vec3::zero(), zero_q),
+                    AtomicMultipole::new(-0.5, Vec3::zero(), theta),
+                ],
+                2,
+            ),
+        ];
+        let params = Gfn2Parameters::bundled_gfn2().unwrap();
+
+        let mut disagreeing = Vec::new();
+        for (label, multipoles, channel) in &cases {
+            let parts = super::screened_pair_components(r_ij, multipoles[0], multipoles[1], 0.0);
+            let mine = [parts.0, parts.1, parts.2][*channel];
+            // `direct_aes_potentials` applies the on-site polarization too, so
+            // take the PAIR term only; with one channel populated it is that
+            // channel, damped.
+            let reference = crate::aes::direct_aes_potentials(&system, &params, multipoles, 0.0)
+                .unwrap()
+                .pair_energy;
+            println!("[{label:>7}] standalone {mine:+.9e}   SCF pair {reference:+.9e}");
+            assert!(
+                mine.abs() > 1.0e-12 && reference.abs() > 1.0e-12,
+                "{label}: degenerate probe ({mine:.3e} vs {reference:.3e}) - it proves nothing"
+            );
+            if mine.signum() != reference.signum() {
+                disagreeing.push(format!("{label} ({mine:+.6e} vs {reference:+.6e})"));
+            }
+        }
+        assert!(
+            disagreeing.is_empty(),
+            "the standalone multipole kernel and the SCF AES kernel disagree on the \
+             SIGN of these channels: {disagreeing:?}. The private sign constants at \
+             the top of multipole.rs are the first thing to check."
+        );
     }
 }
 
@@ -614,8 +731,13 @@ fn aes_damping_correction(
         return Err(Gfn2Error::InvalidInput(format!("AES damping-correction cutoff must be positive for periodic multipole Ewald, got {cutoff}")));
     }
     let correction_cutoff = cutoff.max(1.0e-8);
-    let cn = coordination_numbers(system, correction_cutoff.max(30.0))?;
-    let radii = multipole_damping_radii(system, &cn, damping.shift, damping.kexp, damping.rmax);
+    let cn = crate::coordination::coordination_numbers_with_radii(
+        system,
+        correction_cutoff.max(30.0),
+        &crate::coordination::cn_radii_for_system(params, system)?,
+    )?;
+    let radii =
+        multipole_damping_radii(params, system, &cn, damping.shift, damping.kexp, damping.rmax)?;
     let mut correction = 0.0;
     for_each_directed_short_range_pair(system, correction_cutoff, |pair| {
         let r_ij = -pair.dr;
@@ -644,23 +766,28 @@ fn screened_pair_components(
     (qmu, mumu, qtheta)
 }
 
+/// Local copy of the AES damping-radius map (see `aes::multipole_damping_radii`
+/// for the shared derivation): base radius and valence CN come through the
+/// per-atom accessors so the NN-xTB learnable `atom.mprad` / `atom.mpvcn`
+/// reach the damping correction consistently with the AES energy path.
 fn multipole_damping_radii(
+    params: &crate::params::Gfn2Parameters,
     system: &PeriodicSystem,
     cn: &[f64],
     shift: f64,
     kexp: f64,
     rmax: f64,
-) -> Vec<f64> {
+) -> Result<Vec<f64>> {
     system
         .atoms
         .iter()
         .enumerate()
         .map(|(i, atom)| {
-            let base = multipole_radius_bohr(atom.z);
-            let vcn = multipole_valence_cn(atom.z);
+            let base = params.multipole_radius_for_atom(i, atom.z)?;
+            let vcn = params.multipole_valence_cn_for_atom(i, atom.z)?;
             let arg = cn.get(i).copied().unwrap_or(0.0) - vcn - shift;
             let t1 = (-kexp * arg).exp();
-            base + (rmax - base) / (1.0 + t1)
+            Ok(base + (rmax - base) / (1.0 + t1))
         })
         .collect()
 }

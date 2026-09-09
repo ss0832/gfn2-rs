@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 extern crate gfn2_rs_core as gfn2_rs;
 use gfn2_rs::{
-    native_analytic_gradient, resolve_param_path, run_electronic_core, Cutoffs, ElectronicOptions,
-    ElectronicResult, EwaldOptions, Gfn2Error, Gfn2Parameters, Gfn2PbcModel,
-    NativeAnalyticGradientOptions, PeriodicSystem, Result, Vec3, AUTO_NPRIM, GFN2_PARAM_ENV,
+    native_analytic_gradient, run_electronic_core, Cutoffs, ElectronicOptions, ElectronicResult,
+    EwaldOptions, Gfn2Error, Gfn2Parameters, Gfn2PbcModel, NativeAnalyticGradientOptions,
+    PeriodicSystem, Result, Vec3, AUTO_NPRIM, GFN2_PARAM_ENV,
 };
 use std::{env, fs};
 
@@ -19,9 +19,8 @@ fn main() {
 
 fn run() -> Result<()> {
     let cli = Cli::parse(env::args().skip(1).collect())?;
-    let param_path =
-        resolve_param_path((!cli.param_path.is_empty()).then_some(cli.param_path.as_str()))?;
-    let params = Gfn2Parameters::from_file(&param_path)?;
+    let param_arg = (!cli.param_path.is_empty()).then_some(cli.param_path.as_str());
+    let params = Gfn2Parameters::load(param_arg)?;
     let mut system = PeriodicSystem::from_xyz_file(&cli.xyz_path)?;
     if cli.angstrom {
         system.convert_angstrom_to_bohr();
@@ -1131,7 +1130,7 @@ fn parse_usize(s: &str, flag: &str) -> Result<usize> {
 fn print_usage() {
     eprintln!(
         "water_cluster_opt [--param FILE] [--xyz FILE] [--out FILE] [--trace FILE] [--max-iter N]\n\
-         if --param is omitted, {GFN2_PARAM_ENV} is used\n\
+         if --param is omitted, {GFN2_PARAM_ENV} is used; if that is unset too, the bundled param_gfn2-xtb.txt is used\n\
          [--max-displ BOHR] [--min-displ BOHR] [--grad-tol TOL]\n\
          [--mix X] [--min-mix X] [--max-mix X] [--adaptive-scf|--no-adaptive-scf]\n\
          [--scf-diis|--no-scf-diis] [--diis-start N] [--diis-size N] [--diis-period N] [--diis-restart-factor X]\n\

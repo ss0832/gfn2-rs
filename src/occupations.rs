@@ -341,6 +341,44 @@ fn fermi_fraction(eps: f64, mu: f64, kt: f64) -> f64 {
     1.0 / (1.0 + x.exp())
 }
 
+/// Spatial-orbital occupations (`0..=2`) of `eigenvalues` at a **fixed**
+/// chemical potential, instead of at the one that reproduces a given electron
+/// count.
+///
+/// Every other routine here bisects `mu` from the spectrum it is handed. That
+/// is right for an SCF, and wrong for a set of bands that shares an
+/// equilibrium with one: the `q`-point response needs the filling of the bands
+/// at `k + q`, which is not an SCF mesh point, and those bands belong to the
+/// SAME grand-canonical equilibrium as the mesh. Re-bisecting `mu` from the
+/// `k + q` spectrum alone would put them in a different one, so the response
+/// would relate two states with different chemical potentials.
+///
+/// `electronic_temperature_kelvin <= 0` gives the step function, with a level
+/// within [`FERMI_DEGENERACY_TOL`] of `mu` half filled.
+pub fn occupations_at_fixed_fermi_level(
+    eigenvalues: &[f64],
+    fermi_level: f64,
+    electronic_temperature_kelvin: f64,
+) -> Vec<f64> {
+    let kt = electronic_temperature_kelvin * BOLTZMANN_HARTREE_PER_KELVIN;
+    eigenvalues
+        .iter()
+        .map(|&eps| {
+            if kt <= 0.0 {
+                if eps < fermi_level - FERMI_DEGENERACY_TOL {
+                    2.0
+                } else if eps > fermi_level + FERMI_DEGENERACY_TOL {
+                    0.0
+                } else {
+                    1.0
+                }
+            } else {
+                2.0 * fermi_fraction(eps, fermi_level, kt)
+            }
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct WeightedSpinOccupationResult {
     /// Spin-summed occupation fraction for each weighted one-particle level.  The

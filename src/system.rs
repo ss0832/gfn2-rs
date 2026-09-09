@@ -7,6 +7,12 @@ use std::path::Path;
 
 pub const ANGSTROM_TO_BOHR: f64 = 1.889_726_124_625_770_2;
 
+/// CODATA 2018 hartree-electronvolt relationship, `E_h / e` in volts.
+///
+/// Output-only: every internal energy is in hartree. This lives here so the
+/// CLI orbital report and the Python bindings quote the same number.
+pub const HARTREE_TO_EV: f64 = 27.211_386_245_988;
+
 #[derive(Clone, Debug)]
 pub struct Atom {
     pub z: u8,

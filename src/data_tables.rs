@@ -6,9 +6,18 @@
 //! part of the legacy text parameter file.
 
 use crate::error::{Gfn2Error, Result};
-use crate::system::ANGSTROM_TO_BOHR;
 
 pub const MAX_GFN2_Z: usize = 86;
+
+/// Legacy Bohr radius used by xtb's `xtb_mctc_convert` (`autoaa = 0.52917726`).
+///
+/// xtb converts its internal radii tables (`atomicRad`, `covalentRadD3`) with
+/// this constant, not the modern CODATA value. Using the CODATA conversion here
+/// introduced a systematic ~1e-7 offset in coordination numbers and the
+/// CN-dependent H0 relative to the xtb reference implementation (caught by the
+/// oracle tests in `tests/oracle_gfn2.rs`), so the table accessors below
+/// deliberately match xtb's constant.
+pub const XTB_LEGACY_ANGSTROM_TO_BOHR: f64 = 1.0 / 0.52917726;
 
 /// Atomic radii in Angstrom, indexed by atomic number. Index 0 is unused.
 pub const XTB_ATOMIC_RADII_ANGSTROM: [f64; 87] = [
@@ -193,7 +202,7 @@ pub fn atomic_radius_bohr(z: u8) -> Result<f64> {
             "no xTB atomic radius for Z={z}"
         )));
     }
-    Ok(value * ANGSTROM_TO_BOHR)
+    Ok(value * XTB_LEGACY_ANGSTROM_TO_BOHR)
 }
 
 pub fn covalent_radius_d3_bohr(z: u8) -> Result<f64> {
@@ -206,7 +215,7 @@ pub fn covalent_radius_d3_bohr(z: u8) -> Result<f64> {
             "no mctc covalent radius for Z={z}"
         )));
     }
-    Ok((4.0 / 3.0) * value * ANGSTROM_TO_BOHR)
+    Ok((4.0 / 3.0) * value * XTB_LEGACY_ANGSTROM_TO_BOHR)
 }
 
 pub fn multipole_valence_cn(z: u8) -> f64 {

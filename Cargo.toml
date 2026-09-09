@@ -1,6 +1,6 @@
 [package]
 name = "gfn2-rs"
-version = "0.4.5"
+version = "0.6.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 authors = ["ss0832"]
@@ -8,6 +8,61 @@ description = "Rust-native GFN2-xTB implementation with periodic electrostatics.
 # Binary targets are declared explicitly below; disable autodiscovery so a stray
 # or stale file under src/bin/ can never silently join (or break) the build.
 autobins = false
+# What a published package (the crates.io sdist, and the PyPI sdist maturin
+# drives through `cargo package`) carries. A WHITELIST: `include` takes
+# precedence over `exclude`, so anything not named here does not ship.
+#
+# It is a whitelist and not a blacklist because there is no git repository here,
+# so `cargo package` has no .gitignore to consult. A blacklist has to anticipate
+# every build artefact and scratch file the working tree can grow, and the one
+# this replaced did not: a locally built `_native.*.pyd` (11.8 MB, one Python
+# ABI and one OS, shipped inside a *source* package), its `.pdb`, three
+# `__pycache__` entries, the root `nnxtb_model.gfn2nn` and seven optimizer
+# scratch files were all being published - 21.3 MB of them. A whitelist cannot
+# fail that way: a new kind of junk in the tree is simply not listed.
+#
+# The two parameter files under `data/` are `include_str!`-compiled and both
+# carry an explicit GPL-compatible licence, so they must stay. Nothing else
+# under `data/` ships: NN-xTB training records are read at RUN time from a path
+# the caller supplies, are never compiled in, and are distributed in no channel.
+# `docs/nn-xtb.md` carries the `.gfn2ds` format so a user trains on data of
+# their own.
+include = [
+  "/src/**/*.rs",
+  "/data/param_gfn2-xtb.txt",
+  "/data/param_spin_gfn2.txt",
+  "/docs/**/*.md",
+  # The test suite ships too, so `cargo test` works from a published crate.
+  # Listed by suffix rather than as `/tests/**`: the directory also holds
+  # `__pycache__/*.pyc` from a local pytest run, and a blanket glob would
+  # publish stale bytecode - the exact class of mistake this list exists to
+  # prevent.
+  "/tests/**/*.rs",
+  "/tests/**/*.py",
+  "/tests/**/*.md",
+  "/examples/**",
+  # `models/` ships its README but NOT the trained `.gfn2nn` files. The wheel
+  # needs a copy INSIDE the importable package (see `python/gfn2_rs/models/`),
+  # and shipping both copies put the crate at 24.4 MiB uncompressed / 16.4 MiB
+  # compressed -- over the 10 MiB crates.io accepts without an exemption. So
+  # the package copy is the one the sdist carries: it is the copy a
+  # `pip install --no-binary` has to find in order to build a wheel that can
+  # answer `gfn2_rs.bundled_model_path()`. The release zip carries the
+  # `models/` copy instead, and `tests/attribution.rs` pins the two equal.
+  "/models/README.md",
+  "/python/gfn2_rs/models/*.gfn2nn",
+  "/python/gfn2_rs/models/*.md",
+  "/python/gfn2_rs/*.py",
+  "/scripts/*.py",
+  "/LICENSE",
+  "/LICENSES/*.txt",
+  "/NOTICE",
+  "/THIRD_PARTY_NOTICES.md",
+  "/THIRD_PARTY_LICENSES_RUST.md",
+  "/README.md",
+  "/CHANGELOG.md",
+  "/pyproject.toml",
+]
 
 [lib]
 name = "gfn2_rs_core"
@@ -39,13 +94,34 @@ name = "hessian_check"
 path = "src/bin/hessian_check.rs"
 
 [[bin]]
+name = "cubic_check"
+path = "src/bin/cubic_check.rs"
+
+[[bin]]
 name = "water_cluster_opt"
 path = "src/bin/water_cluster_opt.rs"
 
+[[bin]]
+name = "nn_train"
+path = "src/bin/nn_train.rs"
+
+[[bin]]
+name = "nn_eval"
+path = "src/bin/nn_eval.rs"
+
 [profile.release]
 opt-level = 3
-lto = true
+lto = "fat"
 codegen-units = 1
+
+# The SCF/CPHF numeric kernels are unusably slow at opt-level 0 and the test
+# suite iterates them thousands of times; pin full optimization for debug/test
+# codegen as well (debug assertions and overflow checks stay on).
+[profile.dev]
+opt-level = 3
+
+[profile.dev.package."*"]
+opt-level = 3
 
 [lints.clippy]
 correctness = "deny"

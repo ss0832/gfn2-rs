@@ -9,7 +9,6 @@
 
 use crate::aes::AesPotentials;
 use crate::basis::{BasisSet, EV_TO_HARTREE};
-use crate::data_tables::{atomic_radius_bohr, pauling_en};
 use crate::dispersion::{default_d4_options_from_system, D4SelfConsistent};
 use crate::electronic::{ElectronicResult, KPointGradientBands};
 use crate::error::{Gfn2Error, Result};
@@ -23,7 +22,7 @@ use crate::math::Vec3;
 use crate::model::Gfn2PbcModel;
 use crate::native_gradient::native_ao_scalar_potentials;
 use crate::pairlist::for_each_directed_short_range_pair;
-use crate::params::{AngularMomentum, Gfn2Parameters};
+use crate::params::Gfn2Parameters;
 use crate::system::PeriodicSystem;
 use std::{env, mem, thread};
 
@@ -45,14 +44,21 @@ enum Center {
     Ket,
 }
 
+/// The H0 pair prefactor `0.5 k (h_ii + h_jj) zeta poly(r)` with its first and
+/// second derivatives in the two AO centres.
+///
+/// `pub(crate)`: the wavevector-resolved force-constant assembly in `dfpt`
+/// differentiates the SAME fixed-density energy this module does, per ordered
+/// `(mu, nu, T)` task, and must use the very same prefactor jets so the two
+/// cannot disagree at `q = 0`.
 #[derive(Clone, Debug)]
-struct ShellPolySecond {
-    value: f64,
-    d_bra: Vec3,
-    d_ket: Vec3,
-    h_bra_bra: [[f64; 3]; 3],
-    h_bra_ket: [[f64; 3]; 3],
-    h_ket_ket: [[f64; 3]; 3],
+pub(crate) struct ShellPolySecond {
+    pub(crate) value: f64,
+    pub(crate) d_bra: Vec3,
+    pub(crate) d_ket: Vec3,
+    pub(crate) h_bra_bra: [[f64; 3]; 3],
+    pub(crate) h_bra_ket: [[f64; 3]; 3],
+    pub(crate) h_ket_ket: [[f64; 3]; 3],
 }
 
 /// Fixed-density direct Pulay Hessian for Gamma-point GFN2 references.
@@ -153,7 +159,14 @@ where
         ));
     }
     let coords = super::jet_positions(system);
-    let cn = super::coordination_jets(system, &coords, model.cutoffs.coordination, 0.0, 16.0)?;
+    let cn = super::coordination_jets(
+        &model.params,
+        system,
+        &coords,
+        model.cutoffs.coordination,
+        0.0,
+        16.0,
+    )?;
     if cn.len() != nat {
         return Err(Gfn2Error::InvalidInput(
             "CN-H0 Hessian CN jet dimension mismatch".to_string(),
@@ -204,14 +217,35 @@ where
             }
             let (moments, d_bra, d_ket) = contracted_pair_with_derivatives(ao_mu, ao_nu, rmu, rnu);
             let overlap = moments[0];
-            if overlap.abs() <= 1.0e-18 {
+            // The pair contributes through TWO channels with different
+            // smallness conditions: `cn_hess_scale` is proportional to the
+            // overlap `S`, but the mixed cross term `b_grad (x) grad CN` is
+            // proportional to the overlap GRADIENT `dS`. Screening on `S`
+            // alone silently dropped the cross term for every pair whose
+            // overlap vanishes by SYMMETRY while its gradient does not — an
+            // s-p pair separated along an axis perpendicular to the p lobe
+            // has `S = 0` exactly and `|dS|` of order 0.1. On a water dimer
+            // six such pairs exist and the resulting defect was 3.3e-6
+            // Eh/bohr^2 in the fixed-density block (found by the third
+            // derivative work: its frozen-density double-FD shadow landed at
+            // 1.2e-8 while `direct_pulay_hessian` sat at 3.3e-6, and solving
+            // the difference for the implied `b_grad` weight reproduced it to
+            // 2.8e-15 and singled out exactly one AO pair).
+            let max_d_overlap = d_bra[0]
+                .to_array()
+                .iter()
+                .chain(d_ket[0].to_array().iter())
+                .fold(0.0_f64, |acc, v| acc.max(v.abs()));
+            if overlap.abs() <= 1.0e-18 && max_d_overlap <= 1.0e-18 {
                 return Ok(());
             }
             let si = basis.shell_of_ao(task.mu);
             let sj = basis.shell_of_ao(task.nu);
             let k = h0_scaling(
                 &model.params,
+                si.atom_index,
                 si.z,
+                sj.atom_index,
                 sj.z,
                 si.angular,
                 sj.angular,
@@ -220,6 +254,7 @@ where
             )?;
             let zeta_scale = slater_exponent_scale(si.slater, sj.slater);
             let poly = shell_poly_factor_second(
+                &model.params,
                 system,
                 si.atom_index,
                 sj.atom_index,
@@ -231,11 +266,13 @@ where
             )?;
             let prefactor = 0.5 * k * zeta_scale;
             let b_value = prefactor * poly.value * overlap;
-            if b_value.abs() <= 1.0e-30 {
-                return Ok(());
+            // Same split as the screening above: a vanishing `b_value` kills
+            // only the `cn_hess_scale` channel, never the `b_grad` cross term
+            // assembled below.
+            if b_value.abs() > 1.0e-30 {
+                cn_hess_scale[atom_mu] += p * b_value * dhi;
+                cn_hess_scale[atom_nu] += p * b_value * dhj;
             }
-            cn_hess_scale[atom_mu] += p * b_value * dhi;
-            cn_hess_scale[atom_nu] += p * b_value * dhj;
 
             let mut b_grad = Vec::<(usize, f64)>::with_capacity(6);
             for axis in 0..3 {
@@ -255,17 +292,23 @@ where
                 );
             }
             if !b_grad.is_empty() {
-                // The fixed-density Pulay CN-response force
-                //     g_cn = Sum_a (dE/dCN_a) * grad(CN_a)
-                // has a NON-symmetric exact Jacobian T1 + X2, where the cross block is
-                //     X2 = Sum_a grad(CN_a) (x) d(dE/dCN_a)/dR   (the b_grad ⊗ grad-CN coupling).
-                // `add_sparse_dense_symmetric` deposits b_grad (x) grad-CN in BOTH
-                // orderings, i.e. X1 + X2 = 2*sym(X2). The physical fixed-density Hessian
-                // recovered by the closing `symmetrize_average` is sym(X2) = (X1 + X2)/2,
-                // so weight by 1/2 to avoid double counting this cross term (matches a
-                // finite difference of `electronic_pulay_gradient_stress`).
-                add_sparse_dense_symmetric(hessian, &b_grad, &cn[atom_mu].grad, 0.5 * p * dhi);
-                add_sparse_dense_symmetric(hessian, &b_grad, &cn[atom_nu].grad, 0.5 * p * dhj);
+                // Mixed CN cross term of the exact fixed-density second derivative.
+                // With b(R) = pref*poly*S and h(CN) linear in CN, the product rule on
+                // Tr(P b(R) h(CN(R))) gives BOTH orderings at full weight:
+                //     d2E/dx dy |_P  ⊃  p*dh * ( b_x (x) grad(CN)_y + grad(CN)_x (x) b_y ).
+                // `add_sparse_dense_symmetric` deposits both orderings per call, so the
+                // full-weight cross term needs scale p*dh (NOT p*dh/2). The historical
+                // 1/2 weight reproduced sym(FD of the frozen force) — a convention in
+                // which the CN fold enters the force once — but the relaxed-Hessian
+                // assembly contracts the CPHF density response against the FULL
+                // dH0/dR (CN chain included), so the frozen block must carry the full
+                // d2E/dxdy|_P. The half weight was a systematic ~1.9e-4 Eh/bohr^2
+                // defect that partially cancelled the (also fixed) missing CN chain in
+                // the CPHF derivative matrices, leaving the historical ~9e-5 residual.
+                // With both fixes the water no-AES analytic/semi-numerical deviation
+                // is FD-limited (5.9e-8 at step 1e-4, 4.6e-7 at 1e-3).
+                add_sparse_dense_symmetric(hessian, &b_grad, &cn[atom_mu].grad, p * dhi);
+                add_sparse_dense_symmetric(hessian, &b_grad, &cn[atom_nu].grad, p * dhj);
             }
             Ok(())
         };
@@ -279,33 +322,29 @@ where
     } else {
         let chunk_size = (tasks.len() + workers - 1) / workers;
         let accumulate_ref = &accumulate;
-        let partials = thread::scope(|scope| -> Result<Vec<(Matrix, Vec<f64>)>> {
-            let mut handles = Vec::new();
-            for chunk in tasks.chunks(chunk_size) {
-                handles.push(scope.spawn(move || -> Result<(Matrix, Vec<f64>)> {
+        // rayon's persistent pool rather than `std::thread::scope`: this runs
+        // once per Hessian, and the frequency-loss items call it constantly
+        // across a rayon pool. Spawning a fresh set of OS threads each time
+        // serializes concurrent callers on the OS's process-wide
+        // thread-creation locks (see the measurements at the equivalent site
+        // in `electronic::scc_common::precompute_ao_image_integral_pairs`).
+        // Same chunking and the same in-order merge, so bit-identical.
+        let partials: Vec<Result<(Matrix, Vec<f64>)>> = {
+            use rayon::prelude::*;
+            tasks
+                .par_chunks(chunk_size)
+                .map(|chunk| -> Result<(Matrix, Vec<f64>)> {
                     let mut local_hessian = Matrix::zeros(ndim, ndim);
                     let mut local_cn_hess_scale = vec![0.0_f64; nat];
                     for &task in chunk {
                         accumulate_ref(task, &mut local_hessian, &mut local_cn_hess_scale)?;
                     }
                     Ok((local_hessian, local_cn_hess_scale))
-                }));
-            }
-
-            let mut partials = Vec::with_capacity(handles.len());
-            for handle in handles {
-                match handle.join() {
-                    Ok(result) => partials.push(result?),
-                    Err(_) => {
-                        return Err(Gfn2Error::InvalidInput(
-                            "CN-H0 Hessian worker panicked".to_string(),
-                        ))
-                    }
-                }
-            }
-            Ok(partials)
-        })?;
-        for (local_hessian, local_cn_hess_scale) in partials {
+                })
+                .collect()
+        };
+        for part in partials {
+            let (local_hessian, local_cn_hess_scale) = part?;
             add_matrix(&mut hessian, &local_hessian)?;
             for (dst, src) in cn_hess_scale.iter_mut().zip(local_cn_hess_scale.iter()) {
                 *dst += *src;
@@ -487,10 +526,12 @@ fn accumulate_tasks(
     }
 
     let chunk_size = (tasks.len() + workers - 1) / workers;
-    let partials = thread::scope(|scope| -> Result<Vec<Vec<f64>>> {
-        let mut handles = Vec::new();
-        for chunk in tasks.chunks(chunk_size) {
-            handles.push(scope.spawn(move || -> Result<Vec<f64>> {
+    // rayon's persistent pool; see the note on the CN-H0 walker above.
+    let partials: Vec<Result<Vec<f64>>> = {
+        use rayon::prelude::*;
+        tasks
+            .par_chunks(chunk_size)
+            .map(|chunk| -> Result<Vec<f64>> {
                 let mut local = Matrix::zeros(ndim, ndim);
                 for &task in chunk {
                     accumulate_task(
@@ -505,22 +546,10 @@ fn accumulate_tasks(
                     )?;
                 }
                 Ok(local.as_slice().to_vec())
-            }));
-        }
-
-        let mut partials = Vec::with_capacity(handles.len());
-        for handle in handles {
-            match handle.join() {
-                Ok(result) => partials.push(result?),
-                Err(_) => {
-                    return Err(Gfn2Error::InvalidInput(
-                        "direct Pulay Hessian worker panicked".to_string(),
-                    ))
-                }
-            }
-        }
-        Ok(partials)
-    })?;
+            })
+            .collect()
+    };
+    let partials = partials.into_iter().collect::<Result<Vec<_>>>()?;
 
     let mut hessian = Matrix::zeros(ndim, ndim);
     for partial in partials {
@@ -532,15 +561,16 @@ fn accumulate_tasks(
 }
 
 fn direct_pulay_worker_count(ntasks: usize) -> usize {
-    if ntasks < 64 {
+    if ntasks < 64 || crate::defaults::run_inner_sections_serially() {
         return 1;
     }
-    thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(32)
-        .min(ntasks)
-        .max(1)
+    static PARALLELISM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let n = *PARALLELISM.get_or_init(|| {
+        thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    });
+    n.min(32).min(ntasks).max(1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -576,10 +606,12 @@ fn accumulate_kpoint_tasks(
     }
 
     let chunk_size = (tasks.len() + workers - 1) / workers;
-    let partials = thread::scope(|scope| -> Result<Vec<Vec<f64>>> {
-        let mut handles = Vec::new();
-        for chunk in tasks.chunks(chunk_size) {
-            handles.push(scope.spawn(move || -> Result<Vec<f64>> {
+    // rayon's persistent pool; see the note on the CN-H0 walker above.
+    let partials: Vec<Result<Vec<f64>>> = {
+        use rayon::prelude::*;
+        tasks
+            .par_chunks(chunk_size)
+            .map(|chunk| -> Result<Vec<f64>> {
                 let mut local = Matrix::zeros(ndim, ndim);
                 for &task in chunk {
                     accumulate_kpoint_task(
@@ -595,22 +627,10 @@ fn accumulate_kpoint_tasks(
                     )?;
                 }
                 Ok(local.as_slice().to_vec())
-            }));
-        }
-
-        let mut partials = Vec::with_capacity(handles.len());
-        for handle in handles {
-            match handle.join() {
-                Ok(result) => partials.push(result?),
-                Err(_) => {
-                    return Err(Gfn2Error::InvalidInput(
-                        "k-point direct Pulay Hessian worker panicked".to_string(),
-                    ))
-                }
-            }
-        }
-        Ok(partials)
-    })?;
+            })
+            .collect()
+    };
+    let partials = partials.into_iter().collect::<Result<Vec<_>>>()?;
 
     let mut hessian = Matrix::zeros(ndim, ndim);
     for partial in partials {
@@ -623,11 +643,24 @@ fn accumulate_kpoint_tasks(
 
 fn validate_gamma_fixed_density(electronic: &ElectronicResult) -> Result<()> {
     let n = electronic.basis.len();
-    if electronic.unpaired_electrons != 0 {
-        return Err(Gfn2Error::InvalidInput(
-            "Gamma direct Pulay Hessian route requires a closed-shell Gamma reference".to_string(),
-        ));
-    }
+    // Open-shell references are FINE for the fixed-density blocks: every
+    // contraction here uses the spin-summed density and energy-weighted
+    // density, which the open-shell SCF stores correctly. (The spin-specific
+    // fixed blocks and the two-channel response live in
+    // `hessian::spin_response`.)
+    //
+    // Fractional occupations are fine too, and used to be rejected here for an
+    // open-shell reference only. That guard's stated reason - "the frozen-kernel
+    // terms assume a fixed integer reference" - does not survive reading the
+    // walk: occupations are touched NOWHERE in it except the length check
+    // below, and the whole block contracts `density` and
+    // `energy_weighted_density`, which carry fractional occupations perfectly
+    // well. A closed-shell smeared reference already took this exact route,
+    // since the guard only fired when `unpaired_electrons != 0`. It was a
+    // belt-and-braces rejection at the layer where the open-shell x smeared
+    // combination first became reachable, not a property of these terms; the
+    // reachable case is now pinned by the smeared open-shell
+    // Hessian-vs-gradient-FD acceptance in `hessian::spin_response`.
     if electronic.occupations.len() != n || electronic.orbital_energies.len() != n {
         return Err(Gfn2Error::InvalidInput(
             "Gamma direct Pulay Hessian route requires a Gamma-point electronic result".to_string(),
@@ -650,27 +683,41 @@ fn validate_kpoint_fixed_density(
     bands: &KPointGradientBands,
 ) -> Result<()> {
     let n = electronic.basis.len();
-    if electronic.unpaired_electrons != 0 || bands.beta.is_some() {
-        return Err(Gfn2Error::InvalidInput(
-            "k-point direct Pulay Hessian is implemented for closed-shell Bloch references only"
-                .to_string(),
-        ));
-    }
+    // OPEN SHELL is fine here, for the same reason the Gamma fixed-density
+    // blocks are: every density this walk consumes arrives through
+    // `KPointGradientBands::pair_contraction`, which already SUMS the two
+    // channels when `beta` is present. The guard that used to sit here rejected
+    // `unpaired_electrons != 0 || bands.beta.is_some()` outright; nothing in
+    // the walk justified it, and the reachable case is now pinned by
+    // `pbc_kpoint_open_shell_relaxed_hessian_matches_gradient_fd`.
     if bands.closed_or_common.is_empty() {
         return Err(Gfn2Error::InvalidInput(
             "k-point direct Pulay Hessian requires at least one Bloch point".to_string(),
         ));
     }
-    for (idx, point) in bands.closed_or_common.iter().enumerate() {
-        if point.bands.is_empty() {
-            return Err(Gfn2Error::InvalidInput(format!(
-                "k-point direct Pulay Hessian point {idx} has no bands"
-            )));
+    // Both channels are validated: they share the SCF's `KScfMatrices`, but a
+    // mismatched beta list would still corrupt the spin-summed contraction.
+    let channels = std::iter::once((false, &bands.closed_or_common))
+        .chain(bands.beta.iter().map(|beta| (true, beta)));
+    for (is_beta, points) in channels {
+        let label = if is_beta { "beta " } else { "" };
+        if is_beta && points.len() != bands.closed_or_common.len() {
+            return Err(Gfn2Error::InvalidInput(
+                "k-point direct Pulay Hessian: the beta channel has a different point count"
+                    .to_string(),
+            ));
         }
-        if point.matrices.overlap.re.rows() != n || point.matrices.overlap.re.cols() != n {
-            return Err(Gfn2Error::InvalidInput(format!(
-                "k-point direct Pulay Hessian point {idx} matrix shape mismatch"
-            )));
+        for (idx, point) in points.iter().enumerate() {
+            if point.bands.is_empty() {
+                return Err(Gfn2Error::InvalidInput(format!(
+                    "k-point direct Pulay Hessian {label}point {idx} has no bands"
+                )));
+            }
+            if point.matrices.overlap.re.rows() != n || point.matrices.overlap.re.cols() != n {
+                return Err(Gfn2Error::InvalidInput(format!(
+                    "k-point direct Pulay Hessian {label}point {idx} matrix shape mismatch"
+                )));
+            }
         }
     }
     Ok(())
@@ -969,7 +1016,9 @@ fn accumulate_kpoint_task(
     Ok(())
 }
 
-fn h0_prefactor_second(
+// pub(crate): shared with the `q != 0` force-constant assembly (see
+// `ShellPolySecond`).
+pub(crate) fn h0_prefactor_second(
     params: &Gfn2Parameters,
     system: &PeriodicSystem,
     basis: &BasisSet,
@@ -992,7 +1041,9 @@ fn h0_prefactor_second(
     let sj = basis.shell_of_ao(nu);
     let k = h0_scaling(
         params,
+        si.atom_index,
         si.z,
+        sj.atom_index,
         sj.z,
         si.angular,
         sj.angular,
@@ -1003,6 +1054,7 @@ fn h0_prefactor_second(
     let hjj = ao_hdiag_with_cn(basis, nu, cn)?;
     let zeta_scale = slater_exponent_scale(si.slater, sj.slater);
     let poly = shell_poly_factor_second(
+        params,
         system,
         si.atom_index,
         sj.atom_index,
@@ -1023,7 +1075,12 @@ fn h0_prefactor_second(
     })
 }
 
-fn shell_poly_factor_second(
+// pub(crate): the `q != 0` force-constant assembly needs the bare polynomial
+// jet (without the `h_ii + h_jj` factor) for its CN chain, exactly as
+// `cn_h0_hessian_with_density` below does.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shell_poly_factor_second(
+    params: &crate::params::Gfn2Parameters,
     system: &PeriodicSystem,
     ai: usize,
     aj: usize,
@@ -1048,7 +1105,8 @@ fn shell_poly_factor_second(
     if r <= DIST_EPS {
         return Ok(ShellPolySecond::constant(1.0));
     }
-    let rr = atomic_radius_bohr(zi)? + atomic_radius_bohr(zj)?;
+    // Per-atom `atom.arad` overlay when installed, else the table.
+    let rr = params.poly_radius_for_atom(ai, zi)? + params.poly_radius_for_atom(aj, zj)?;
     let scaled = (r / rr).max(0.0).sqrt();
     let ai_scale = 0.01 * ipoly;
     let aj_scale = 0.01 * jpoly;
@@ -1302,55 +1360,8 @@ fn ao_hdiag_with_cn(basis: &BasisSet, ao: usize, cn: &[f64]) -> Result<f64> {
     Ok(base - kcn_ev * cn[atom] * EV_TO_HARTREE)
 }
 
-fn h0_scaling(
-    params: &Gfn2Parameters,
-    za: u8,
-    zb: u8,
-    la: AngularMomentum,
-    lb: AngularMomentum,
-    val_a: bool,
-    val_b: bool,
-) -> Result<f64> {
-    let kdiff = params.required_global("kdiff")?;
-    Ok(match (val_a, val_b) {
-        (true, true) => {
-            let base = valence_k_scale(params, la, lb)?;
-            let den = (pauling_en(za)? - pauling_en(zb)?).powi(2);
-            let en_scale = 0.01 * params.required_global("enscale")?;
-            let en_scale4 = params.global("enscale4", 0.0);
-            base * (1.0 + en_scale * den * (1.0 + en_scale4 * den)) * params.pair_scaling(za, zb)
-        }
-        (false, false) => kdiff,
-        (false, true) => 0.5 * (valence_k_scale(params, lb, lb)? + kdiff),
-        (true, false) => 0.5 * (valence_k_scale(params, la, la)? + kdiff),
-    })
-}
-
-fn valence_k_scale(
-    params: &Gfn2Parameters,
-    la: AngularMomentum,
-    lb: AngularMomentum,
-) -> Result<f64> {
-    use AngularMomentum::*;
-    match (la, lb) {
-        (S, S) => params.required_global("ks"),
-        (P, P) => params.required_global("kp"),
-        (D, D) | (F, F) | (G, G) => params.required_global("kd"),
-        (S, D) | (D, S) => params.required_global("ksd"),
-        (P, D) | (D, P) => params.required_global("kpd"),
-        _ => Ok(0.5 * (angular_k(params, la)? + angular_k(params, lb)?)),
-    }
-}
-
-fn angular_k(params: &Gfn2Parameters, l: AngularMomentum) -> Result<f64> {
-    match l {
-        AngularMomentum::S => params.required_global("ks"),
-        AngularMomentum::P => params.required_global("kp"),
-        AngularMomentum::D | AngularMomentum::F | AngularMomentum::G => {
-            params.required_global("kd")
-        }
-    }
-}
+// Shared with every other path (carries the NN-xTB per-atom EN overlay).
+use crate::electronic::h0_scaling;
 
 fn slater_exponent_scale(za: f64, zb: f64) -> f64 {
     let denom = za + zb;

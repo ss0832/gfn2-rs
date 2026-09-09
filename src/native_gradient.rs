@@ -10,14 +10,24 @@
 //! terms for SCC/D4/AES are therefore not approximated by finite differences;
 //! explicit geometry terms are added analytically from the same pair kernels used
 //! by the energy path.
+//!
+//! **EXPERIMENTAL divide-and-conquer references**: when the electronic options
+//! request the DC density path (`dc_enabled`), the same contractions run with
+//! the partition-assembled `P_DC`/`W_DC` stored on the result (molecular /
+//! Gamma) or with the Fourier-summed per-k `P_DC(k)`/`W_DC(k)` contractions
+//! (k-point meshes), which is the analytic gradient of the DC Mermin free
+//! energy at fixed partition (exact in the saturated-buffer regime; see the
+//! derivation notes in [`crate::dc`]).  The homogeneous-strain stress is the
+//! fixed-partition virial: the same walkers accumulate the strain derivative
+//! with the partition frozen, excluding only the partition-boundary strain
+//! response (zero with saturated buffers).
 
 use crate::aes::{
     direct_aes_explicit_gradient, direct_aes_explicit_gradient_stress, ewald_aes_explicit_gradient,
     ewald_aes_explicit_gradient_stress, ewald_aes_potentials, AesPotentials,
 };
 use crate::basis::{AOBasisFunction, BasisSet, BasisShell, EV_TO_HARTREE};
-use crate::coordination::{coordination_with_derivatives, CoordinationOptions};
-use crate::data_tables::{atomic_radius_bohr, pauling_en};
+use crate::coordination::CoordinationOptions;
 use crate::dispersion::{default_d4_options_from_system, D4SelfConsistent};
 use crate::electronic::{
     kpoint_electronic_pulay_gradient_stress, run_electronic_core, ElectronicOptions,
@@ -30,7 +40,7 @@ use crate::integrals::{
 };
 use crate::ko_ewald::{
     ewald_coulomb_forces_stress, ewald_coulomb_potential, periodic_dimensionality,
-    r3_pair_ewald_forces_stress_3d_with_coeff, r3_pair_ewald_geometry_matrix_3d, r3_self_potential,
+    r3_pair_ewald_forces_stress_3d_with_coeff, r3_pair_ewald_geometry_matrix_3d,
     PeriodicDimensionality,
 };
 use crate::lattice::{ImageOffset, Lattice};
@@ -41,7 +51,7 @@ use crate::occupations::spin_resolved_occupations;
 use crate::pairlist::{for_each_directed_short_range_pair, for_each_unique_short_range_pair};
 use crate::params::{AngularMomentum, Gfn2Parameters};
 use crate::system::PeriodicSystem;
-use std::{env, thread};
+use std::thread;
 
 const H0_WEXP: f64 = 0.5;
 const DIST_EPS: f64 = 1.0e-12;
@@ -78,6 +88,35 @@ impl Default for NativeAnalyticGradientOptions {
     }
 }
 
+/// Convert a homogeneous-strain derivative `dE/deps` into the derivative with
+/// respect to the Cartesian components of the individual lattice vectors,
+/// `grad[i][c] = dE/da_{i,c}`, with the atoms held at fixed FRACTIONAL
+/// coordinates (the constraint the strain derivative itself carries).
+///
+/// # The contraction
+///
+/// Write `A` for the matrix whose COLUMNS are the lattice vectors, so
+/// `A[c][i]` is component `c` of lattice vector `i` and a fixed fractional
+/// coordinate `f` sits at `r = A f`. A displacement `dA` of the cell is the
+/// strain `eps = dA A^{-1}`, so
+///
+/// ```text
+/// dE = sum_{c,beta} S[c][beta] eps[c][beta]
+///    = sum_{c,i} dA[c][i] { sum_beta S[c][beta] (A^-1)[i][beta] }
+/// ```
+///
+/// i.e. the strain derivative contracts with the **row** of `A^{-1}` belonging
+/// to the lattice vector being differentiated. [`Lattice::inverse_rows`]
+/// returns exactly those rows, so the index pair is `inv_rows[i][beta]`.
+///
+/// Contracting with the column instead — `inv_rows[beta][i]`, what this
+/// function did before v0.6.1 — is the transpose. `A^{-1}` is symmetric
+/// exactly when the cell is orthorhombic, so the two agree on every
+/// orthorhombic cell and disagree on every other one; that is why the defect
+/// survived a test suite whose periodic fixtures are all orthorhombic. It is
+/// pinned now by
+/// `tests::lattice_gradient_conversion_matches_a_model_energy_finite_difference`,
+/// which differences a model energy of the cell in both parametrisations.
 pub fn lattice_gradient_from_strain_derivative(
     lattice: &Lattice,
     strain_derivative: [[f64; 3]; 3],
@@ -89,7 +128,7 @@ pub fn lattice_gradient_from_strain_derivative(
         for cart in 0..3 {
             let mut value = 0.0;
             for beta in 0..3 {
-                value += strain_derivative[cart][beta] * inv_rows[beta][lattice_vector];
+                value += strain_derivative[cart][beta] * inv_rows[lattice_vector][beta];
             }
             grad[lattice_vector][cart] = value;
         }
@@ -138,42 +177,8 @@ pub(crate) fn electronic_density_response_gradient_stress(
         ));
     }
 
-    let cn_cutoff = native_effective_coordination_cutoff(system, &options.electronic, model);
-    let mut d4_opts = default_d4_options_from_system(system);
-    if options.electronic.d4_cutoff > 0.0 {
-        d4_opts.cutoff = options.electronic.d4_cutoff;
-    }
-    if options.electronic.d4_atm_cutoff > 0.0 {
-        d4_opts.atm_cutoff = options.electronic.d4_atm_cutoff;
-    }
-    d4_opts.cn_cutoff = if options.electronic.d4_cn_cutoff > 0.0 {
-        options.electronic.d4_cn_cutoff
-    } else {
-        cn_cutoff
-    };
-    d4_opts.cn_smoothing = options.electronic.coordination_smoothing.max(0.0);
-    if options.electronic.d4_smoothing >= 0.0 {
-        d4_opts.cutoff_smoothing = options.electronic.d4_smoothing;
-        d4_opts.atm_smoothing = options.electronic.d4_smoothing;
-    }
-    if options.electronic.d4_atm_smoothing >= 0.0 {
-        d4_opts.atm_smoothing = options.electronic.d4_atm_smoothing;
-    }
-    d4_opts.atm_workers = options.electronic.d4_atm_workers;
-    d4_opts.enabled = options.include_d4 && options.electronic.enable_d4;
-    d4_opts.atm_enabled = options.electronic.enable_d4_atm;
-    d4_opts.native_reference_enabled = true;
-    if system.lattice.is_none() {
-        if options.electronic.d4_cutoff <= 0.0 && model.cutoffs.d4 <= 0.0 {
-            d4_opts.cutoff = 0.0;
-        }
-        if options.electronic.d4_atm_cutoff <= 0.0 && model.cutoffs.d4 <= 0.0 {
-            d4_opts.atm_cutoff = 0.0;
-        }
-        if options.electronic.d4_cn_cutoff <= 0.0 && cn_cutoff <= 0.0 {
-            d4_opts.cn_cutoff = 0.0;
-        }
-    }
+    let d4_opts =
+        native_gradient_d4_options(system, &options.electronic, model, options.include_d4);
 
     let d4_scalar_shift = if d4_opts.enabled {
         if result.d4_atomic_potential.len() == system.atoms.len() {
@@ -353,42 +358,8 @@ impl DensityResponsePulayContext {
 
         // --- perturbation-independent scalar/AES potentials (mirror
         // electronic_density_response_gradient_stress) ---
-        let cn_cutoff = native_effective_coordination_cutoff(system, &options.electronic, model);
-        let mut d4_opts = default_d4_options_from_system(system);
-        if options.electronic.d4_cutoff > 0.0 {
-            d4_opts.cutoff = options.electronic.d4_cutoff;
-        }
-        if options.electronic.d4_atm_cutoff > 0.0 {
-            d4_opts.atm_cutoff = options.electronic.d4_atm_cutoff;
-        }
-        d4_opts.cn_cutoff = if options.electronic.d4_cn_cutoff > 0.0 {
-            options.electronic.d4_cn_cutoff
-        } else {
-            cn_cutoff
-        };
-        d4_opts.cn_smoothing = options.electronic.coordination_smoothing.max(0.0);
-        if options.electronic.d4_smoothing >= 0.0 {
-            d4_opts.cutoff_smoothing = options.electronic.d4_smoothing;
-            d4_opts.atm_smoothing = options.electronic.d4_smoothing;
-        }
-        if options.electronic.d4_atm_smoothing >= 0.0 {
-            d4_opts.atm_smoothing = options.electronic.d4_atm_smoothing;
-        }
-        d4_opts.atm_workers = options.electronic.d4_atm_workers;
-        d4_opts.enabled = options.include_d4 && options.electronic.enable_d4;
-        d4_opts.atm_enabled = options.electronic.enable_d4_atm;
-        d4_opts.native_reference_enabled = true;
-        if system.lattice.is_none() {
-            if options.electronic.d4_cutoff <= 0.0 && model.cutoffs.d4 <= 0.0 {
-                d4_opts.cutoff = 0.0;
-            }
-            if options.electronic.d4_atm_cutoff <= 0.0 && model.cutoffs.d4 <= 0.0 {
-                d4_opts.atm_cutoff = 0.0;
-            }
-            if options.electronic.d4_cn_cutoff <= 0.0 && cn_cutoff <= 0.0 {
-                d4_opts.cn_cutoff = 0.0;
-            }
-        }
+        let d4_opts =
+            native_gradient_d4_options(system, &options.electronic, model, options.include_d4);
         let d4_scalar_shift = if d4_opts.enabled {
             if result.d4_atomic_potential.len() == system.atoms.len() {
                 result.d4_atomic_potential.clone()
@@ -561,7 +532,9 @@ impl DensityResponsePulayContext {
                         let sj = basis.shell_of_ao(nu);
                         let k = h0_scaling(
                             &model.params,
+                            si.atom_index,
                             si.z,
+                            sj.atom_index,
                             sj.z,
                             si.angular,
                             sj.angular,
@@ -570,6 +543,7 @@ impl DensityResponsePulayContext {
                         )?;
                         let zeta_scale = slater_exponent_scale(si.slater, sj.slater);
                         let (poly, _, _) = shell_poly_factor_derivative(
+                            &model.params,
                             system,
                             si.atom_index,
                             sj.atom_index,
@@ -597,7 +571,7 @@ impl DensityResponsePulayContext {
         }
 
         let cn_deriv = if enable_cn {
-            coordination_with_derivatives(
+            crate::coordination::coordination_with_derivatives_and_radii(
                 system,
                 CoordinationOptions {
                     cutoff: options
@@ -607,6 +581,7 @@ impl DensityResponsePulayContext {
                     smooth_width: options.electronic.coordination_smoothing.max(0.0),
                     steepness: 16.0,
                 },
+                &crate::coordination::cn_radii_for_system(&model.params, system)?,
             )?
         } else {
             crate::coordination::CoordinationDerivatives {
@@ -701,13 +676,115 @@ impl DensityResponsePulayContext {
     }
 }
 
+/// D4 options for the native-gradient assemblies, kept in the same policy
+/// family as the SCF energy path (CN, ATM smoothing, cutoffs, all-pair
+/// molecular fallback). One definition shared by the molecular/Gamma gradient,
+/// the k-point gradient and both density-response preparations — these four
+/// used to carry verbatim copies of this block. The no-lattice cutoff zeroing
+/// is a no-op on the k-point path (a k-point mesh requires a cell), so sharing
+/// it is behavior-identical there.
+fn native_gradient_d4_options(
+    system: &PeriodicSystem,
+    electronic: &ElectronicOptions,
+    model: &Gfn2PbcModel,
+    include_d4: bool,
+) -> crate::dispersion::D4Options {
+    let cn_cutoff = native_effective_coordination_cutoff(system, electronic, model);
+    let mut d4_opts = default_d4_options_from_system(system);
+    if electronic.d4_cutoff > 0.0 {
+        d4_opts.cutoff = electronic.d4_cutoff;
+    }
+    if electronic.d4_atm_cutoff > 0.0 {
+        d4_opts.atm_cutoff = electronic.d4_atm_cutoff;
+    }
+    d4_opts.cn_cutoff = if electronic.d4_cn_cutoff > 0.0 {
+        electronic.d4_cn_cutoff
+    } else {
+        cn_cutoff
+    };
+    d4_opts.cn_smoothing = electronic.coordination_smoothing.max(0.0);
+    if electronic.d4_smoothing >= 0.0 {
+        d4_opts.cutoff_smoothing = electronic.d4_smoothing;
+        d4_opts.atm_smoothing = electronic.d4_smoothing;
+    }
+    if electronic.d4_atm_smoothing >= 0.0 {
+        d4_opts.atm_smoothing = electronic.d4_atm_smoothing;
+    }
+    d4_opts.atm_workers = electronic.d4_atm_workers;
+    d4_opts.enabled = include_d4 && electronic.enable_d4;
+    d4_opts.atm_enabled = electronic.enable_d4_atm;
+    d4_opts.native_reference_enabled = true;
+    if system.lattice.is_none() {
+        if electronic.d4_cutoff <= 0.0 && model.cutoffs.d4 <= 0.0 {
+            d4_opts.cutoff = 0.0;
+        }
+        if electronic.d4_atm_cutoff <= 0.0 && model.cutoffs.d4 <= 0.0 {
+            d4_opts.atm_cutoff = 0.0;
+        }
+        if electronic.d4_cn_cutoff <= 0.0 && cn_cutoff <= 0.0 {
+            d4_opts.cn_cutoff = 0.0;
+        }
+    }
+    d4_opts
+}
+
 pub fn native_analytic_gradient(
     system: &PeriodicSystem,
     model: &Gfn2PbcModel,
+    options: NativeAnalyticGradientOptions,
+) -> Result<NativeAnalyticGradientResult> {
+    native_analytic_gradient_impl(system, model, options, None)
+}
+
+/// [`native_analytic_gradient`] reusing an ALREADY-CONVERGED SCC state instead
+/// of re-running `run_electronic_core`. The caller asserts that `electronic`
+/// was produced on this exact `system`/`model` with electronic options
+/// equivalent to `options.electronic` (same physics switches) at a charge
+/// tolerance at least as tight as the gradient's stationarity cap. Used by the
+/// NN trainer, whose evaluation SCC already converges at gradient-grade
+/// tolerance - re-running the SCC here cost seconds per gradient for zero
+/// information. Molecular/Gamma references only (the k-point path manages its
+/// own SCC state).
+pub fn native_analytic_gradient_with_electronic(
+    system: &PeriodicSystem,
+    model: &Gfn2PbcModel,
+    options: NativeAnalyticGradientOptions,
+    electronic: ElectronicResult,
+) -> Result<NativeAnalyticGradientResult> {
+    if !electronic.converged {
+        return Err(Gfn2Error::InvalidInput(
+            "native_analytic_gradient_with_electronic requires a converged SCC state".to_string(),
+        ));
+    }
+    if electronic.atomic_charges.len() != system.atoms.len() {
+        return Err(Gfn2Error::InvalidInput(
+            "native_analytic_gradient_with_electronic: the SCC state does not match this system"
+                .to_string(),
+        ));
+    }
+    native_analytic_gradient_impl(system, model, options, Some(electronic))
+}
+
+fn native_analytic_gradient_impl(
+    system: &PeriodicSystem,
+    model: &Gfn2PbcModel,
     mut options: NativeAnalyticGradientOptions,
+    precomputed_electronic: Option<ElectronicResult>,
 ) -> Result<NativeAnalyticGradientResult> {
     let _profile_total = crate::profile::scope("native_gradient.total");
     crate::electronic::apply_fourth_order_coefficient(&options.electronic);
+    // Divide-and-conquer references (molecular, Gamma-periodic, k-point) all
+    // share one derivation: the subsystem eigenproblems are solved on the
+    // (k-phased) folded H/S blocks, so `-Tr(W_DC dS)` already means the folded
+    // image sum `sum_T dS_{mu 0, nu T}` the periodic Pulay walkers evaluate
+    // (see the derivation notes in [`crate::dc`]).  A k-point mesh dispatches
+    // to `native_kpoint_analytic_gradient`, whose DC branch feeds the per-k
+    // `P_DC(k)`/`W_DC(k)` contractions to the standard k-point walker.  The
+    // homogeneous-strain stress is the FIXED-PARTITION virial: the same
+    // contractions accumulate the strain derivative with the partition (cores,
+    // buffer spheres, buffer lattice images) held fixed; the excluded
+    // partition-boundary strain response is a cutoff-control-style small term
+    // that vanishes with saturated buffers (see [`crate::dc`]).
     // EEQ-BC D4 charge source (non-PBC): the dispersion uses SCF-independent
     // charges, so the D4 geometric force is evaluated at q_eeqbc and the explicit
     // charge response dq/dR is added at the end (the SCF carries no D4 coupling).
@@ -726,6 +803,13 @@ pub fn native_analytic_gradient(
     };
     if let Some(mesh) = options.electronic.kpoint_grid {
         if mesh != [1, 1, 1] {
+            if precomputed_electronic.is_some() {
+                return Err(Gfn2Error::InvalidInput(
+                    "native_analytic_gradient_with_electronic supports molecular/Gamma \
+                     references only; the k-point gradient manages its own SCC state"
+                        .to_string(),
+                ));
+            }
             return native_kpoint_analytic_gradient(system, model, options);
         }
     }
@@ -746,49 +830,18 @@ pub fn native_analytic_gradient(
     };
     options.electronic.charge_tolerance = options.electronic.charge_tolerance.min(native_tol_cap);
     options.electronic.max_scf = options.electronic.max_scf.max(1);
-    let result = {
-        let _profile = crate::profile::scope("native_gradient.run_electronic_core");
-        run_electronic_core(system, model, options.electronic.clone())?
+    let result = match precomputed_electronic {
+        Some(result) => result,
+        None => {
+            let _profile = crate::profile::scope("native_gradient.run_electronic_core");
+            run_electronic_core(system, model, options.electronic.clone())?
+        }
     };
 
     // Keep the native-gradient D4 settings in the same policy family as the SCF
     // energy path, including CN, ATM smoothing, and cutoffs.
-    let cn_cutoff = native_effective_coordination_cutoff(system, &options.electronic, model);
-    let mut d4_opts = default_d4_options_from_system(system);
-    if options.electronic.d4_cutoff > 0.0 {
-        d4_opts.cutoff = options.electronic.d4_cutoff;
-    }
-    if options.electronic.d4_atm_cutoff > 0.0 {
-        d4_opts.atm_cutoff = options.electronic.d4_atm_cutoff;
-    }
-    d4_opts.cn_cutoff = if options.electronic.d4_cn_cutoff > 0.0 {
-        options.electronic.d4_cn_cutoff
-    } else {
-        cn_cutoff
-    };
-    d4_opts.cn_smoothing = options.electronic.coordination_smoothing.max(0.0);
-    if options.electronic.d4_smoothing >= 0.0 {
-        d4_opts.cutoff_smoothing = options.electronic.d4_smoothing;
-        d4_opts.atm_smoothing = options.electronic.d4_smoothing;
-    }
-    if options.electronic.d4_atm_smoothing >= 0.0 {
-        d4_opts.atm_smoothing = options.electronic.d4_atm_smoothing;
-    }
-    d4_opts.atm_workers = options.electronic.d4_atm_workers;
-    d4_opts.enabled = options.include_d4 && options.electronic.enable_d4;
-    d4_opts.atm_enabled = options.electronic.enable_d4_atm;
-    d4_opts.native_reference_enabled = true;
-    if system.lattice.is_none() {
-        if options.electronic.d4_cutoff <= 0.0 && model.cutoffs.d4 <= 0.0 {
-            d4_opts.cutoff = 0.0;
-        }
-        if options.electronic.d4_atm_cutoff <= 0.0 && model.cutoffs.d4 <= 0.0 {
-            d4_opts.atm_cutoff = 0.0;
-        }
-        if options.electronic.d4_cn_cutoff <= 0.0 && cn_cutoff <= 0.0 {
-            d4_opts.cn_cutoff = 0.0;
-        }
-    }
+    let d4_opts =
+        native_gradient_d4_options(system, &options.electronic, model, options.include_d4);
 
     // Use the generic classical route for repulsion and D4 only.  Its SCC block is
     // atom-resolved and is meant for fixed-charge model diagnostics; the electronic
@@ -946,7 +999,7 @@ pub fn native_analytic_gradient(
             model.cutoffs.aes
         };
         match periodic_dimensionality(system.lattice.as_ref()) {
-            PeriodicDimensionality::ZeroD | PeriodicDimensionality::OneD => {
+            PeriodicDimensionality::ZeroD | PeriodicDimensionality::OneD { .. } => {
                 if options.compute_stress {
                     let _profile = crate::profile::scope("native_gradient.direct_aes_explicit");
                     direct_aes_explicit_gradient_stress(
@@ -1012,6 +1065,26 @@ pub fn native_analytic_gradient(
     for (g, e) in gradient.iter_mut().zip(lr_exchange_gradient.iter()) {
         *g += *e;
     }
+    // Spin-polarization Mulliken-Pulay term: E_spin = 1/2 m^T W m with the
+    // shell magnetizations m built from the SPIN density and the overlap, so
+    // its explicit overlap chain dE_spin = sum_l V_l dm_l (V = W m) survives
+    // the frozen-orbital stationarity. It was entirely missing before v0.5.0
+    // (spin-polarized ground gradients were ~2e-4 off their FD).
+    let mut spin_stress = [[0.0_f64; 3]; 3];
+    if options.electronic.spin_polarization.enabled && result.spin_polarization_energy != 0.0 {
+        let _profile = crate::profile::scope("native_gradient.spin_pulay");
+        let (spin_pulay, spin_virial) = spin_polarization_pulay_gradient_stress(
+            system,
+            &result,
+            &options.electronic.spin_polarization.parameters,
+            model.cutoffs.integral,
+            options.compute_stress,
+        )?;
+        for (g, e) in gradient.iter_mut().zip(spin_pulay.iter()) {
+            *g += *e;
+        }
+        spin_stress = spin_virial;
+    }
     let mut stress = if options.compute_stress {
         class.stress
     } else {
@@ -1020,6 +1093,7 @@ pub fn native_analytic_gradient(
     if options.compute_stress {
         add_matrix_local(&mut stress, &electronic_pulay.stress);
         add_matrix_local(&mut stress, &aes_explicit_stress);
+        add_matrix_local(&mut stress, &spin_stress);
     }
     let forces = gradient.iter().map(|&g| -g).collect::<Vec<_>>();
     let max_gradient = gradient
@@ -1270,31 +1344,8 @@ fn native_kpoint_analytic_gradient(
         run_electronic_core(system, model, options.electronic.clone())?
     };
 
-    let cn_cutoff = native_effective_coordination_cutoff(system, &options.electronic, model);
-    let mut d4_opts = default_d4_options_from_system(system);
-    if options.electronic.d4_cutoff > 0.0 {
-        d4_opts.cutoff = options.electronic.d4_cutoff;
-    }
-    if options.electronic.d4_atm_cutoff > 0.0 {
-        d4_opts.atm_cutoff = options.electronic.d4_atm_cutoff;
-    }
-    d4_opts.cn_cutoff = if options.electronic.d4_cn_cutoff > 0.0 {
-        options.electronic.d4_cn_cutoff
-    } else {
-        cn_cutoff
-    };
-    d4_opts.cn_smoothing = options.electronic.coordination_smoothing.max(0.0);
-    if options.electronic.d4_smoothing >= 0.0 {
-        d4_opts.cutoff_smoothing = options.electronic.d4_smoothing;
-        d4_opts.atm_smoothing = options.electronic.d4_smoothing;
-    }
-    if options.electronic.d4_atm_smoothing >= 0.0 {
-        d4_opts.atm_smoothing = options.electronic.d4_atm_smoothing;
-    }
-    d4_opts.atm_workers = options.electronic.d4_atm_workers;
-    d4_opts.enabled = options.include_d4 && options.electronic.enable_d4;
-    d4_opts.atm_enabled = options.electronic.enable_d4_atm;
-    d4_opts.native_reference_enabled = true;
+    let d4_opts =
+        native_gradient_d4_options(system, &options.electronic, model, options.include_d4);
 
     let mut class = {
         let _profile = crate::profile::scope("native_gradient.kpoint.classical_gradients_stress");
@@ -1342,13 +1393,29 @@ fn native_kpoint_analytic_gradient(
 
     let electronic_pulay = {
         let _profile = crate::profile::scope("native_gradient.kpoint.electronic_pulay");
-        kpoint_electronic_pulay_gradient_stress(
-            system,
-            model,
-            &result,
-            &options.electronic,
-            options.compute_stress,
-        )?
+        if options.electronic.dc_enabled {
+            // Per-k DC gradient: the standard k-point Pulay/CN walker runs with
+            // the Fourier-summed `P_DC(k)`/`W_DC(k)` contractions of the fixed
+            // partition stored on the result. The global-Fermi-level term
+            // vanishes through the k-weighted electron-count constraint
+            // (`mu_F dN = 0`); see `crate::dc` and
+            // `kpoint_dc_electronic_pulay_gradient_stress` for the derivation.
+            crate::electronic::kpoint_dc_electronic_pulay_gradient_stress(
+                system,
+                model,
+                &result,
+                &options.electronic,
+                options.compute_stress,
+            )?
+        } else {
+            kpoint_electronic_pulay_gradient_stress(
+                system,
+                model,
+                &result,
+                &options.electronic,
+                options.compute_stress,
+            )?
+        }
     };
 
     let (aes_explicit_gradient, aes_explicit_stress) =
@@ -1359,7 +1426,7 @@ fn native_kpoint_analytic_gradient(
                 model.cutoffs.aes
             };
             match periodic_dimensionality(system.lattice.as_ref()) {
-                PeriodicDimensionality::ZeroD | PeriodicDimensionality::OneD => {
+                PeriodicDimensionality::ZeroD | PeriodicDimensionality::OneD { .. } => {
                     if options.compute_stress {
                         direct_aes_explicit_gradient_stress(
                             system,
@@ -1418,6 +1485,15 @@ fn native_kpoint_analytic_gradient(
     for (g, e) in gradient.iter_mut().zip(lr_exchange_gradient.iter()) {
         *g += *e;
     }
+    // Spin-polarization Mulliken-Pulay term (E_spin = 1/2 m^T W m): on the
+    // k-point path this overlap chain is folded INSIDE the k-point Pulay
+    // walker (`accumulate_kpoint_pulay_pair` adds
+    // `contraction.spin_density * spin_scalar` to the per-pair overlap
+    // derivative coefficient, with the per-image phase contraction of the
+    // per-k spin densities), so the molecular
+    // `spin_polarization_pulay_gradient_stress` walker must NOT run here:
+    // it would double-count the term, and it needs the real AO spin density
+    // that a multi-k reference does not carry.
     let mut stress = if options.compute_stress {
         class.stress
     } else {
@@ -1493,13 +1569,13 @@ fn pulay_worker_count(ntasks: usize) -> usize {
     if PULAY_FORCE_SERIAL.with(|c| c.get()) {
         return 1;
     }
-    if ntasks < 2048 {
+    if ntasks < 2048 || crate::defaults::run_inner_sections_serially() {
         return 1;
     }
-    let requested = env::var("GFN2_GRAD_THREADS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or_else(|| {
+    // Cached: both the env read and `available_parallelism` are process-wide
+    // calls, and this sits on the per-gradient path of every worker.
+    let requested = crate::defaults::cached_env("GFN2_GRAD_THREADS", |v| {
+        v.and_then(|s| s.parse::<usize>().ok()).unwrap_or_else(|| {
             // Use the full machine parallelism (the k-point Pulay path already
             // caps at 32). The old cap of 8 left half the cores idle on >=16-core
             // machines for the dominant Pulay/overlap-derivative phase.
@@ -1507,7 +1583,8 @@ fn pulay_worker_count(ntasks: usize) -> usize {
                 .map(|n| n.get())
                 .unwrap_or(1)
                 .min(32)
-        });
+        })
+    });
     requested.max(1).min(ntasks.max(1))
 }
 
@@ -1683,12 +1760,18 @@ pub(crate) fn electronic_pulay_gradient_stress(
         }
     } else {
         let chunk = (tasks.len() + workers - 1) / workers;
-        let mut partials = Vec::new();
         let process_pair_ref = &process_pair;
-        thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for part in tasks.chunks(chunk) {
-                handles.push(scope.spawn(move || -> Result<(Vec<Vec3>, [[f64; 3]; 3])> {
+        // rayon's persistent pool rather than `std::thread::scope`: this runs
+        // once per gradient, and spawning a fresh set of OS threads that often
+        // serializes concurrent callers on the OS's process-wide
+        // thread-creation locks (see the measurements at the equivalent site
+        // in `electronic::scc_common::precompute_ao_image_integral_pairs`).
+        // Same chunking and the same in-order merge, so bit-identical.
+        let partials: Vec<Result<(Vec<Vec3>, [[f64; 3]; 3])>> = {
+            use rayon::prelude::*;
+            tasks
+                .par_chunks(chunk)
+                .map(|part| -> Result<(Vec<Vec3>, [[f64; 3]; 3])> {
                     let mut local_grad = vec![Vec3::zero(); system.atoms.len()];
                     let mut local_sigma = [[0.0_f64; 3]; 3];
                     for task in part {
@@ -1702,15 +1785,9 @@ pub(crate) fn electronic_pulay_gradient_stress(
                         )?;
                     }
                     Ok((local_grad, local_sigma))
-                }));
-            }
-            for handle in handles {
-                match handle.join() {
-                    Ok(value) => partials.push(value),
-                    Err(_) => panic!("electronic Pulay gradient worker thread panicked"),
-                }
-            }
-        });
+                })
+                .collect()
+        };
         for part in partials {
             let (local_grad, local_sigma) = part?;
             for (g, lg) in grad.iter_mut().zip(local_grad.iter()) {
@@ -1870,7 +1947,9 @@ fn cn_dependent_h0_gradient_stress(
         let sj = basis.shell_of_ao(nu);
         let k = h0_scaling(
             &model.params,
+            si.atom_index,
             si.z,
+            sj.atom_index,
             sj.z,
             si.angular,
             sj.angular,
@@ -1879,6 +1958,7 @@ fn cn_dependent_h0_gradient_stress(
         )?;
         let zeta_scale = slater_exponent_scale(si.slater, sj.slater);
         let (poly, _, _) = shell_poly_factor_derivative(
+            &model.params,
             system,
             si.atom_index,
             sj.atom_index,
@@ -1949,11 +2029,13 @@ fn cn_dependent_h0_gradient_stress(
     } else {
         let chunk = (tasks.len() + workers - 1) / workers;
         let accumulate_ref = &accumulate;
-        let mut partials = Vec::new();
-        thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for part in tasks.chunks(chunk) {
-                handles.push(scope.spawn(move || -> Result<Vec<f64>> {
+        // rayon's persistent pool, same reasoning and same bit-identical
+        // chunking as the electronic Pulay walker above.
+        let partials: Vec<Result<Vec<f64>>> = {
+            use rayon::prelude::*;
+            tasks
+                .par_chunks(chunk)
+                .map(|part| -> Result<Vec<f64>> {
                     let mut local = vec![0.0_f64; system.atoms.len()];
                     for task in part {
                         accumulate_ref(
@@ -1965,15 +2047,9 @@ fn cn_dependent_h0_gradient_stress(
                         )?;
                     }
                     Ok(local)
-                }));
-            }
-            for handle in handles {
-                match handle.join() {
-                    Ok(value) => partials.push(value),
-                    Err(_) => panic!("CN-H0 gradient worker thread panicked"),
-                }
-            }
-        });
+                })
+                .collect()
+        };
         for part in partials {
             let local = part?;
             for (dst, src) in denergy_dcn.iter_mut().zip(local.iter()) {
@@ -1981,13 +2057,14 @@ fn cn_dependent_h0_gradient_stress(
             }
         }
     }
-    let cn_deriv = coordination_with_derivatives(
+    let cn_deriv = crate::coordination::coordination_with_derivatives_and_radii(
         system,
         CoordinationOptions {
             cutoff: options.coordination_cutoff.max(model.cutoffs.coordination),
             smooth_width: options.coordination_smoothing.max(0.0),
             steepness: 16.0,
         },
+        &crate::coordination::cn_radii_for_system(&model.params, system)?,
     )?;
     let mut grad = vec![Vec3::zero(); system.atoms.len()];
     let mut sigma = [[0.0_f64; 3]; 3];
@@ -2075,7 +2152,9 @@ fn shell_resolved_ies_potentials(
     let mut pot = vec![0.0_f64; basis.shells.len()];
     add_onsite_shell_ies_potentials(&model.params, basis, shell_charges, &mut pot)?;
     match periodic_dimensionality(system.lattice.as_ref()) {
-        PeriodicDimensionality::ThreeD | PeriodicDimensionality::TwoD { .. } => {
+        PeriodicDimensionality::ThreeD
+        | PeriodicDimensionality::TwoD { .. }
+        | PeriodicDimensionality::OneD { .. } => {
             let atom_charges = atom_charges_from_shells(nat, basis, shell_charges)?;
             let atom_pot = ewald_coulomb_potential(
                 system,
@@ -2112,19 +2191,17 @@ fn shell_resolved_ies_potentials(
                     .map(|atom| atom.position)
                     .collect::<Vec<_>>();
                 let geometry = r3_pair_ewald_geometry_matrix_3d(lattice, &positions, model.ewald)?;
-                let self_term = r3_self_potential(model.ewald.alpha.max(1.0e-12));
+                // Same-atom shell pairs sit at r = 0 and keep the r = 0
+                // correction that is already in `geometry[a][a]`; see
+                // `scc_common::add_shell_r3_long_range_kernel_3d`.
                 for (ish, si) in basis.shells.iter().enumerate() {
                     let ai = si.atom_index;
                     let mut value = 0.0;
                     for (jsh, sj) in basis.shells.iter().enumerate() {
                         let aj = sj.atom_index;
-                        let mut kernel = geometry[ai][aj];
-                        if ai == aj && ish != jsh {
-                            kernel -= self_term;
-                        }
                         value += shell_charges[jsh]
                             * shell_r3_coefficient_for_shells(&model.params, si, sj)?
-                            * kernel;
+                            * geometry[ai][aj];
                     }
                     pot[ish] += value;
                 }
@@ -2222,7 +2299,8 @@ fn third_order_shell_potentials_native(
     let c4 = crate::electronic::fourth_order_coefficient();
     let mut out = vec![0.0; basis.shells.len()];
     for (i, shell) in basis.shells.iter().enumerate() {
-        let gamma = third_order_shell_gamma_native(params, shell.z, shell.angular)?;
+        let gamma =
+            third_order_shell_gamma_native(params, shell.atom_index, shell.z, shell.angular)?;
         let q = shell_charges[i];
         out[i] = gamma * q * q;
         if c4 != 0.0 {
@@ -2230,8 +2308,8 @@ fn third_order_shell_potentials_native(
             // gamma4 = C * kappa^2 / eta (eta = gam*(1+0.1*lpar), the shell
             // hardness). Mirrors `electronic::third_order_shell_potentials` so the
             // SCF and the gradient stay consistent.
-            let eta =
-                params.element(shell.z)?.gam * (1.0 + 0.1 * shell.lpar_raw.unwrap_or(0.0));
+            let eta = params.element_for_atom(shell.atom_index, shell.z)?.gam
+                * (1.0 + 0.1 * shell.lpar_raw.unwrap_or(0.0));
             if eta.abs() > 1.0e-12 {
                 let g4 = c4 * gamma * gamma / eta;
                 out[i] += g4 * q * q * q;
@@ -2243,10 +2321,12 @@ fn third_order_shell_potentials_native(
 
 fn third_order_shell_gamma_native(
     params: &Gfn2Parameters,
+    atom_index: usize,
     z: u8,
     l: AngularMomentum,
 ) -> Result<f64> {
-    let atom = params.element(z)?.gam3_model();
+    let element = params.element_for_atom(atom_index, z)?;
+    let atom = element.gam3_model();
     let scale = match l {
         AngularMomentum::S => params.required_global("gam3s")?,
         AngularMomentum::P => params.required_global("gam3p")?,
@@ -2258,7 +2338,8 @@ fn third_order_shell_gamma_native(
             }
         }
     };
-    Ok(atom * scale)
+    // NN-xTB learnable K_{a,l}: 1.0 unless a per-atom overlay shifts it.
+    Ok(atom * scale * element.third_order_scale_for(l))
 }
 
 fn gfn2_kind_native(z: u8) -> u8 {
@@ -2292,7 +2373,9 @@ pub(crate) fn shell_resolved_ies_gradient_stress(
     let atom_shells = shell_indices_by_atom(basis, nat);
 
     match periodic_dimensionality(system.lattice.as_ref()) {
-        PeriodicDimensionality::ThreeD | PeriodicDimensionality::TwoD { .. } => {
+        PeriodicDimensionality::ThreeD
+        | PeriodicDimensionality::TwoD { .. }
+        | PeriodicDimensionality::OneD { .. } => {
             let atom_charges = atom_charges_from_shells(nat, basis, shell_charges)?;
             let coul = ewald_coulomb_forces_stress(
                 system,
@@ -2333,19 +2416,14 @@ pub(crate) fn shell_resolved_ies_gradient_stress(
                     .map(|atom| atom.position)
                     .collect::<Vec<_>>();
                 let mut atom_coeff = vec![vec![0.0_f64; nat]; nat];
-                let mut shell_diag_self = vec![0.0_f64; nat];
                 for (ish, si) in basis.shells.iter().enumerate() {
                     let ai = si.atom_index;
                     let qi = shell_charges[ish];
                     for (jsh, sj) in basis.shells.iter().enumerate() {
                         let aj = sj.atom_index;
-                        let value = qi
+                        atom_coeff[ai][aj] += qi
                             * shell_charges[jsh]
                             * shell_r3_coefficient_for_shells(&model.params, si, sj)?;
-                        atom_coeff[ai][aj] += value;
-                        if ish == jsh {
-                            shell_diag_self[ai] += value;
-                        }
                     }
                 }
                 let weights = vec![1.0_f64; nat];
@@ -2356,12 +2434,11 @@ pub(crate) fn shell_resolved_ies_gradient_stress(
                     |i, j| Ok(atom_coeff[i][j]),
                     model.ewald,
                 )?;
+                // The r = 0 correction that `r3_pair_ewald_*` applies to the
+                // atom diagonal already covers every same-atom shell pair,
+                // which is what the shell-resolved sum needs; see
+                // `scc_common::add_shell_r3_long_range_kernel_3d`.
                 energy += r3.energy;
-                let self_energy_pref = -2.0 * model.ewald.alpha.max(1.0e-12).powi(3)
-                    / (3.0 * std::f64::consts::PI.sqrt());
-                for atom in 0..nat {
-                    energy += self_energy_pref * (shell_diag_self[atom] - atom_coeff[atom][atom]);
-                }
                 for (f, rf) in forces.iter_mut().zip(r3.forces.iter()) {
                     *f += *rf;
                 }
@@ -2545,7 +2622,7 @@ fn shell_gamma_derivative(
 
 fn shell_hardness(params: &Gfn2Parameters, shell: &BasisShell) -> Result<f64> {
     let angular_offset = 0.1 * shell.lpar_raw.unwrap_or(0.0);
-    Ok(params.element(shell.z)?.gam * (1.0 + angular_offset))
+    Ok(params.element_for_atom(shell.atom_index, shell.z)?.gam * (1.0 + angular_offset))
 }
 
 fn shell_r3_coefficient_for_shells(
@@ -2658,7 +2735,119 @@ fn ao_indices_by_atom(natoms: usize, basis: &BasisSet) -> Result<Vec<Vec<usize>>
     Ok(out)
 }
 
-fn h0_prefactor_and_derivatives(
+/// Explicit overlap chain of the spin-polarization energy:
+/// `dE_spin/dx = sum_l V_l dm_l/dx` with `V = W m` and
+/// `dm_l = sum_{mu in l, nu} P_spin_{mu,nu} dS_{mu,nu}` (the same row-shell
+/// Mulliken attribution as `shell_magnetizations_from_spin_density`,
+/// symmetrized over the pair). Self-image pairs cancel exactly in the
+/// gradient (both centers are the same atom).
+/// Explicit overlap chain of `E_spin = 1/2 m^T W m` and its VIRIAL.
+///
+/// `W` is a table of element/shell constants and the spin density is frozen
+/// (variational), so the only geometry dependence of the spin-polarization
+/// energy is the overlap inside the shell magnetizations `m_l = sum_{mu in l,
+/// nu} P^spin_{mu,nu} S_{mu,nu}`. The strain derivative is therefore the
+/// exact strain analogue of the force: the same per-pair contribution
+/// projected onto the two centers, which is what makes the virial a
+/// two-line addition to this walker rather than a separate derivation.
+pub(crate) fn spin_polarization_pulay_gradient_stress(
+    system: &PeriodicSystem,
+    result: &crate::electronic::ElectronicResult,
+    spin_params: &crate::spin::SpinPolarizationParameters,
+    integral_cutoff: f64,
+    compute_stress: bool,
+) -> Result<(Vec<Vec3>, [[f64; 3]; 3])> {
+    let basis = &result.basis;
+    let n = basis.len();
+    let Some(spin_density) = result.spin_density.as_ref() else {
+        return Err(crate::error::Gfn2Error::InvalidInput(
+            "spin Pulay gradient: the reference carries no AO spin density".to_string(),
+        ));
+    };
+    if spin_density.rows() != n || spin_density.cols() != n {
+        return Err(crate::error::Gfn2Error::InvalidInput(
+            "spin Pulay gradient: spin density shape mismatch".to_string(),
+        ));
+    }
+    let state = crate::spin::spin_polarization_state(
+        basis,
+        spin_params,
+        &result.spin_shell_magnetizations,
+    )?;
+    let potentials = &state.shell_potentials;
+    let mut ao_by_atom: Vec<Vec<usize>> = vec![Vec::new(); system.atoms.len()];
+    for (idx, ao) in basis.aos.iter().enumerate() {
+        ao_by_atom[ao.atom_index].push(idx);
+    }
+    let mut out = vec![Vec3::zero(); system.atoms.len()];
+    let mut sigma = [[0.0_f64; 3]; 3];
+    crate::pairlist::for_each_directed_short_range_pair(system, integral_cutoff, |pair| {
+        if pair.i == pair.j {
+            // Self-image: both centers move together; zero net force. The
+            // VIRIAL is not zero for such a pair in general, but a self-image
+            // overlap depends on the lattice vector alone, and that dependence
+            // is carried by `rj = ri + dr` below for the i != j images; the
+            // i == j case contributes `r_i (x) g + (r_i + dr) (x) (-g) =
+            // -dr (x) g`, which is exactly what the `add_pair_strain` form
+            // below accumulates when the two centers are the same atom.
+            let ri = system.atoms[pair.i].position;
+            let rj = ri + pair.dr;
+            for &mu in &ao_by_atom[pair.i] {
+                let v_mu = potentials[basis.aos[mu].shell_index];
+                for &nu in &ao_by_atom[pair.j] {
+                    let p = spin_density[(mu, nu)];
+                    if p.abs() < 1.0e-18 {
+                        continue;
+                    }
+                    let v_nu = potentials[basis.aos[nu].shell_index];
+                    let weight = p * 0.5 * (v_mu + v_nu);
+                    if weight.abs() < 1.0e-18 || !compute_stress {
+                        continue;
+                    }
+                    let (_, _, d_ket) =
+                        contracted_pair_with_derivatives(&basis.aos[mu], &basis.aos[nu], ri, rj);
+                    add_pair_strain(&mut sigma, pair.dr, d_ket[0] * weight);
+                }
+            }
+            return Ok(());
+        }
+        let ri = system.atoms[pair.i].position;
+        let rj = system.atoms[pair.i].position + pair.dr;
+        for &mu in &ao_by_atom[pair.i] {
+            let v_mu = potentials[basis.aos[mu].shell_index];
+            for &nu in &ao_by_atom[pair.j] {
+                let p = spin_density[(mu, nu)];
+                if p.abs() < 1.0e-18 {
+                    continue;
+                }
+                let v_nu = potentials[basis.aos[nu].shell_index];
+                let weight = p * 0.5 * (v_mu + v_nu);
+                if weight.abs() < 1.0e-18 {
+                    continue;
+                }
+                let (_, d_bra, d_ket) =
+                    contracted_pair_with_derivatives(&basis.aos[mu], &basis.aos[nu], ri, rj);
+                let g_bra = d_bra[0] * weight;
+                let g_ket = d_ket[0] * weight;
+                out[pair.i] += g_bra;
+                out[pair.j] += g_ket;
+                if compute_stress {
+                    // The ket center sits at `ri + dr`, NOT at the ket atom's
+                    // home position: the image translation is part of the
+                    // strained geometry.
+                    add_center_gradient_strain(&mut sigma, ri, g_bra);
+                    add_center_gradient_strain(&mut sigma, rj, g_ket);
+                }
+            }
+        }
+        Ok(())
+    })?;
+    // The walker accumulates the VIRIAL `sum r (x) dE/dr`; the stress the
+    // caller adds to is the virial per unit volume.
+    Ok((out, virial_to_stress_local(system, sigma)))
+}
+
+pub(crate) fn h0_prefactor_and_derivatives(
     params: &Gfn2Parameters,
     system: &PeriodicSystem,
     basis: &BasisSet,
@@ -2674,7 +2863,9 @@ fn h0_prefactor_and_derivatives(
     let sj = basis.shell_of_ao(nu);
     let k = h0_scaling(
         params,
+        si.atom_index,
         si.z,
+        sj.atom_index,
         sj.z,
         si.angular,
         sj.angular,
@@ -2685,6 +2876,7 @@ fn h0_prefactor_and_derivatives(
     let hjj = ao_hdiag_with_cn(&basis.aos[nu], cn)?;
     let zeta_scale = slater_exponent_scale(si.slater, sj.slater);
     let (poly, dpoly_bra, dpoly_ket) = shell_poly_factor_derivative(
+        params,
         system,
         si.atom_index,
         sj.atom_index,
@@ -2704,55 +2896,8 @@ fn ao_hdiag_with_cn(ao: &AOBasisFunction, cn: &[f64]) -> Result<f64> {
     Ok(ao.hdiag_ha - kcn_ev * c * EV_TO_HARTREE)
 }
 
-fn h0_scaling(
-    params: &Gfn2Parameters,
-    za: u8,
-    zb: u8,
-    la: AngularMomentum,
-    lb: AngularMomentum,
-    val_a: bool,
-    val_b: bool,
-) -> Result<f64> {
-    let kdiff = params.required_global("kdiff")?;
-    Ok(match (val_a, val_b) {
-        (true, true) => {
-            let base = valence_k_scale(params, la, lb)?;
-            let den = (pauling_en(za)? - pauling_en(zb)?).powi(2);
-            let en_scale = 0.01 * params.required_global("enscale")?;
-            let en_scale4 = params.global("enscale4", 0.0);
-            base * (1.0 + en_scale * den * (1.0 + en_scale4 * den)) * params.pair_scaling(za, zb)
-        }
-        (false, false) => kdiff,
-        (false, true) => 0.5 * (valence_k_scale(params, lb, lb)? + kdiff),
-        (true, false) => 0.5 * (valence_k_scale(params, la, la)? + kdiff),
-    })
-}
-
-fn valence_k_scale(
-    params: &Gfn2Parameters,
-    la: AngularMomentum,
-    lb: AngularMomentum,
-) -> Result<f64> {
-    use AngularMomentum::*;
-    match (la, lb) {
-        (S, S) => params.required_global("ks"),
-        (P, P) => params.required_global("kp"),
-        (D, D) | (F, F) | (G, G) => params.required_global("kd"),
-        (S, D) | (D, S) => params.required_global("ksd"),
-        (P, D) | (D, P) => params.required_global("kpd"),
-        _ => Ok(0.5 * (angular_k(params, la)? + angular_k(params, lb)?)),
-    }
-}
-
-fn angular_k(params: &Gfn2Parameters, l: AngularMomentum) -> Result<f64> {
-    match l {
-        AngularMomentum::S => params.required_global("ks"),
-        AngularMomentum::P => params.required_global("kp"),
-        AngularMomentum::D | AngularMomentum::F | AngularMomentum::G => {
-            params.required_global("kd")
-        }
-    }
-}
+// Shared with every other path (carries the NN-xTB per-atom EN overlay).
+use crate::electronic::h0_scaling;
 
 fn slater_exponent_scale(za: f64, zb: f64) -> f64 {
     let denom = za + zb;
@@ -2763,6 +2908,7 @@ fn slater_exponent_scale(za: f64, zb: f64) -> f64 {
 }
 
 fn shell_poly_factor_derivative(
+    params: &crate::params::Gfn2Parameters,
     system: &PeriodicSystem,
     ai: usize,
     aj: usize,
@@ -2787,7 +2933,7 @@ fn shell_poly_factor_derivative(
     if r <= DIST_EPS {
         return Ok((1.0, Vec3::zero(), Vec3::zero()));
     }
-    let rr = atomic_radius_bohr(zi)? + atomic_radius_bohr(zj)?;
+    let rr = params.poly_radius_for_atom(ai, zi)? + params.poly_radius_for_atom(aj, zj)?;
     let scaled = (r / rr).max(0.0).sqrt();
     let fi = 1.0 + 0.01 * ipoly * scaled;
     let fj = 1.0 + 0.01 * jpoly * scaled;
@@ -2796,4 +2942,341 @@ fn shell_poly_factor_derivative(
     let dpoly_dr = (0.01 * ipoly * fj + 0.01 * jpoly * fi) * dscaled_dr;
     let u = dr / r;
     Ok((poly, u * (-dpoly_dr), u * dpoly_dr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::electronic::{run_electronic_core, ElectronicOptions};
+    use crate::lattice::Lattice;
+    use crate::math::Mat3;
+    use crate::model::Gfn2PbcModel;
+    use crate::system::Atom;
+
+    /// Displacement (bohr) of ONE lattice-vector component in the finite
+    /// difference below. Large enough that the central difference clears the
+    /// SCC noise floor (~1e-12 Eh at `charge_tolerance = 1e-12`, so ~1e-8
+    /// Eh/bohr after dividing by `2h`), small enough that the `O(h^2)`
+    /// truncation stays far below the 1e-6 acceptance.
+    const CELL_FD_STEP: f64 = 1.0e-4;
+
+    fn gradient_options() -> NativeAnalyticGradientOptions {
+        let mut electronic = ElectronicOptions::default();
+        electronic.charge_tolerance = 1.0e-12;
+        electronic.final_polish_iterations = 40;
+        electronic.max_scf = 400;
+        NativeAnalyticGradientOptions {
+            electronic,
+            // Match `charge_tolerance` so the gradient's own SCC and the
+            // finite difference's differentiate the same converged energy.
+            scf_tolerance_cap: 1.0e-12,
+            compute_stress: true,
+            ..NativeAnalyticGradientOptions::default()
+        }
+    }
+
+    /// Near-equilibrium water (bohr), placed away from the cell origin so that
+    /// no fractional coordinate is 0 and every lattice vector moves the atoms.
+    fn water_cartesian() -> Vec<(u8, Vec3)> {
+        let o = Vec3::new(2.0, 2.5, 3.0);
+        vec![
+            (8, o),
+            (1, o + Vec3::new(1.441_831_528_684_59, 0.0, 1.103_678_791_643_26)),
+            (1, o + Vec3::new(-1.441_831_528_684_59, 0.0, 1.103_678_791_643_26)),
+        ]
+    }
+
+    /// Rebuild the system on `cell` with the atoms held at FIXED FRACTIONAL
+    /// coordinates. That constraint is what `dE/da_i` means: the derivative
+    /// the strain tensor knows about moves the atoms affinely with the cell.
+    fn system_on(cell: Mat3, fracs: &[(u8, Vec3)]) -> PeriodicSystem {
+        let lattice = Lattice::new(cell, [true; 3]).expect("non-singular cell");
+        let atoms = fracs
+            .iter()
+            .map(|(z, f)| Atom {
+                z: *z,
+                position: cell.mul_vec(*f),
+            })
+            .collect();
+        PeriodicSystem::new(atoms, Some(lattice))
+    }
+
+    fn shifted_cell(cell: Mat3, lattice_vector: usize, cart: usize, delta: f64) -> Mat3 {
+        let mut columns = [cell.col[0], cell.col[1], cell.col[2]];
+        let mut a = columns[lattice_vector].to_array();
+        a[cart] += delta;
+        columns[lattice_vector] = Vec3::new(a[0], a[1], a[2]);
+        Mat3::from_columns(columns[0], columns[1], columns[2])
+    }
+
+    /// `(I + h e_c e_beta^T) A`: the strain that
+    /// [`lattice_gradient_from_strain_derivative`]'s argument differentiates,
+    /// applied to the cell alone.
+    fn strained_cell(cell: Mat3, c: usize, beta: usize, h: f64) -> Mat3 {
+        let mut columns = [cell.col[0], cell.col[1], cell.col[2]];
+        for col in columns.iter_mut() {
+            let mut a = col.to_array();
+            a[c] += h * a[beta];
+            *col = Vec3::new(a[0], a[1], a[2]);
+        }
+        Mat3::from_columns(columns[0], columns[1], columns[2])
+    }
+
+    /// A smooth, rotation-invariant model energy of the CELL ALONE,
+    /// `E(A) = sum_ij c_ij (a_i . a_j)` with arbitrary fixed `c_ij = c_ji`.
+    ///
+    /// It stands in for the real energy in the conversion test below. Being
+    /// quadratic in `A`, its central difference is exact to roundoff in BOTH
+    /// parametrisations (strain and lattice vector), so the only thing that
+    /// test can fail on is the conversion between them.
+    fn model_energy(cell: Mat3) -> f64 {
+        const C: [[f64; 3]; 3] = [[1.0, 0.3, -0.2], [0.3, 0.7, 0.5], [-0.2, 0.5, 1.3]];
+        let mut energy = 0.0;
+        for i in 0..3 {
+            for j in 0..3 {
+                energy += C[i][j] * cell.col[i].dot(cell.col[j]);
+            }
+        }
+        energy
+    }
+
+    /// THE pin for the convention, with no SCC and no physics noise in the way.
+    ///
+    /// For `cell' = (I + eps) cell` the chain rule through `eps = dA A^{-1}`
+    /// gives `dE/da_{i,c} = sum_beta (dE/deps)[c][beta] (A^{-1})[i][beta]`:
+    /// the strain derivative contracts with the ROW of `A^{-1}` belonging to
+    /// the lattice vector being differentiated. Contracting with the column is
+    /// the transpose, and `A^{-1}` is symmetric exactly when the cell is
+    /// orthorhombic — which is why the triclinic case below is the one that
+    /// can tell them apart, and why every periodic test in this crate (all of
+    /// them orthorhombic) could not.
+    ///
+    /// Both sides here are finite differences of the same model energy, so
+    /// neither restates the formula under test.
+    #[test]
+    fn lattice_gradient_conversion_matches_a_model_energy_finite_difference() {
+        for (label, lattice) in [
+            (
+                "triclinic",
+                Lattice::from_lengths_angles(9.0, 10.0, 11.0, 80.0, 85.0, 95.0, [true; 3]).unwrap(),
+            ),
+            (
+                "orthorhombic",
+                Lattice::from_lengths_angles(9.0, 10.0, 11.0, 90.0, 90.0, 90.0, [true; 3]).unwrap(),
+            ),
+        ] {
+            let cell = lattice.cell;
+            let h = 1.0e-4;
+            let mut strain = [[0.0_f64; 3]; 3];
+            for (c, row) in strain.iter_mut().enumerate() {
+                for (beta, value) in row.iter_mut().enumerate() {
+                    *value = (model_energy(strained_cell(cell, c, beta, h))
+                        - model_energy(strained_cell(cell, c, beta, -h)))
+                        / (2.0 * h);
+                }
+            }
+            let converted = lattice_gradient_from_strain_derivative(&lattice, strain);
+            for i in 0..3 {
+                for c in 0..3 {
+                    let direct = (model_energy(shifted_cell(cell, i, c, h))
+                        - model_energy(shifted_cell(cell, i, c, -h)))
+                        / (2.0 * h);
+                    assert!(
+                        (converted[i][c] - direct).abs() <= 1.0e-8 * direct.abs().max(1.0),
+                        "{label}: dE/da[{i}][{c}] from the strain derivative {:.9e} vs the \
+                         direct finite difference {direct:.9e}",
+                        converted[i][c]
+                    );
+                }
+            }
+        }
+    }
+
+    fn total_energy(
+        system: &PeriodicSystem,
+        model: &Gfn2PbcModel,
+        electronic: &ElectronicOptions,
+    ) -> f64 {
+        let result =
+            run_electronic_core(system, model, electronic.clone()).expect("SCC in the cell FD");
+        assert!(
+            result.converged,
+            "the cell finite difference needs a converged SCC at every displaced cell"
+        );
+        result.total_energy
+    }
+
+    /// `lattice_gradient_from_strain_derivative` must turn `dE/deps` into
+    /// `dE/da_{i,c}` — the derivative of the total energy with respect to one
+    /// Cartesian component of ONE lattice vector, atoms held at fixed
+    /// fractional coordinates. This differentiates the energy directly and
+    /// compares.
+    fn cell_gradient_matches_finite_difference(lattice: Lattice, label: &str) {
+        let params = Gfn2Parameters::bundled_gfn2().expect("bundled GFN2 parameters");
+        let model = Gfn2PbcModel::new(params);
+        let options = gradient_options();
+        let cell = lattice.cell;
+        let fracs: Vec<(u8, Vec3)> = water_cartesian()
+            .into_iter()
+            .map(|(z, r)| (z, lattice.frac_of(r)))
+            .collect();
+        let system = system_on(cell, &fracs);
+
+        let result = native_analytic_gradient(&system, &model, options.clone())
+            .expect("analytic gradient with stress");
+        // The finite difference below differentiates exactly the energy the
+        // stress tensor belongs to; pin that before differentiating it.
+        let reference = total_energy(&system, &model, &options.electronic);
+        assert!(
+            (result.total_energy - reference).abs() < 1.0e-9,
+            "{label}: the gradient's total energy {:.12} and the SCC energy {reference:.12} differ",
+            result.total_energy
+        );
+
+        // `dE/deps` is symmetric for a rotationally invariant energy, so the
+        // row/column convention of `stress` cannot change what follows — and
+        // an asymmetric result would mean the stress itself is wrong.
+        let volume = lattice.volume();
+        let mut strain = [[0.0_f64; 3]; 3];
+        for (c, row) in strain.iter_mut().enumerate() {
+            for (b, value) in row.iter_mut().enumerate() {
+                *value = volume * result.stress[c][b];
+            }
+        }
+        for c in 0..3 {
+            for b in 0..3 {
+                assert!(
+                    (strain[c][b] - strain[b][c]).abs() < 1.0e-7,
+                    "{label}: dE/deps is not symmetric at ({c},{b}): {:.6e} vs {:.6e}",
+                    strain[c][b],
+                    strain[b][c]
+                );
+            }
+        }
+
+        let analytic = lattice_gradient_from_strain_derivative(&lattice, strain);
+        for i in 0..3 {
+            for c in 0..3 {
+                let plus = system_on(shifted_cell(cell, i, c, CELL_FD_STEP), &fracs);
+                let minus = system_on(shifted_cell(cell, i, c, -CELL_FD_STEP), &fracs);
+                let fd = (total_energy(&plus, &model, &options.electronic)
+                    - total_energy(&minus, &model, &options.electronic))
+                    / (2.0 * CELL_FD_STEP);
+                // Measured baseline on this fixture: 5.7e-6 Eh/bohr, i.e.
+                // 7e-8 Eh/bohr^3 once divided back through the cell, which is
+                // the periodic analytic-stress/finite-difference residual of
+                // this crate (`spin.rs` records ~1.2e-6 Eh/bohr^3 for its own
+                // 9-bohr fixture and attributes it to the same machinery).
+                // This test therefore pins sign, magnitude and the factor of
+                // the volume end to end; the ROW-vs-COLUMN convention is
+                // pinned separately, and exactly, by
+                // `lattice_gradient_conversion_matches_a_model_energy_finite_difference`.
+                assert!(
+                    (analytic[i][c] - fd).abs() < 2.0e-5,
+                    "{label}: dE/da[{i}][{c}] analytic {:.9e} vs finite difference {fd:.9e} \
+                     (difference {:.3e} Eh/bohr)",
+                    analytic[i][c],
+                    (analytic[i][c] - fd).abs()
+                );
+            }
+        }
+    }
+
+    /// End-to-end check on a triclinic cell with the real GFN2 energy: sign,
+    /// magnitude and the factor of the volume, all the way from the analytic
+    /// stress to `dE/da`. The ROW-vs-COLUMN convention is pinned exactly, and
+    /// without physics noise, by
+    /// [`lattice_gradient_conversion_matches_a_model_energy_finite_difference`].
+    ///
+    /// **The cell lengths are deliberately not round numbers.** The image
+    /// counts are `ceil(cutoff / plane_height)`, so a cell whose plane height
+    /// divides one of the cutoffs exactly sits on a step of that ceiling and
+    /// the two sides of the finite difference then sum different numbers of
+    /// images. Measured on `9, 10, 11` bohr (where `30 / 10` is exactly 3):
+    /// every derivative touching the `b` axis carried a fixed ~1.5e-7 Eh jump,
+    /// so its finite-difference error grew as `1 / h` — 4.2e-4 at
+    /// `h = 2e-4`, 7.7e-4 at 1e-4, 1.5e-3 at 5e-5 — while every other
+    /// component stayed put. The energy really is only piecewise smooth in the
+    /// cell there; the fixture avoids the steps rather than pretending
+    /// otherwise.
+    #[test]
+    fn lattice_gradient_matches_cell_finite_difference_triclinic() {
+        let lattice =
+            Lattice::from_lengths_angles(9.37, 10.53, 11.71, 80.0, 85.0, 95.0, [true; 3]).unwrap();
+        cell_gradient_matches_finite_difference(lattice, "triclinic");
+    }
+
+    /// Control: for an orthorhombic cell `A^{-1}` is diagonal, both
+    /// contractions agree, and this case says nothing about the convention.
+    /// It is here so a future change cannot "fix" the triclinic test by
+    /// breaking the case every other periodic test uses.
+    #[test]
+    fn lattice_gradient_matches_cell_finite_difference_orthorhombic() {
+        let lattice =
+            Lattice::from_lengths_angles(9.37, 10.53, 11.71, 90.0, 90.0, 90.0, [true; 3]).unwrap();
+        cell_gradient_matches_finite_difference(lattice, "orthorhombic");
+    }
+
+    /// Diagnostic, not an acceptance test: prints the analytic strain
+    /// derivative against its OWN finite difference (the `stress_check`
+    /// protocol) and then the converted lattice-vector gradient against its
+    /// finite difference, at three step sizes. Run with
+    /// `cargo test --release --lib -- cell_derivative_diagnostic --ignored --nocapture`.
+    /// Noise moves with `h`; a wrong term does not.
+    #[test]
+    #[ignore = "diagnostic printout, not an assertion"]
+    fn cell_derivative_diagnostic() {
+        let lattice =
+            Lattice::from_lengths_angles(9.0, 10.0, 11.0, 90.0, 90.0, 90.0, [true; 3]).unwrap();
+        let params = Gfn2Parameters::bundled_gfn2().unwrap();
+        let model = Gfn2PbcModel::new(params);
+        let options = gradient_options();
+        let cell = lattice.cell;
+        let fracs: Vec<(u8, Vec3)> = water_cartesian()
+            .into_iter()
+            .map(|(z, r)| (z, lattice.frac_of(r)))
+            .collect();
+        let system = system_on(cell, &fracs);
+        let result = native_analytic_gradient(&system, &model, options.clone()).unwrap();
+        let volume = lattice.volume();
+        let mut strain = [[0.0_f64; 3]; 3];
+        for c in 0..3 {
+            for b in 0..3 {
+                strain[c][b] = volume * result.stress[c][b];
+            }
+        }
+        println!("volume {volume:.6}");
+        for h in [2.0e-4_f64, 1.0e-4, 5.0e-5] {
+            println!("--- h = {h:.1e}");
+            for c in 0..3 {
+                for b in 0..3 {
+                    let plus = system_on(strained_cell(cell, c, b, h), &fracs);
+                    let minus = system_on(strained_cell(cell, c, b, -h), &fracs);
+                    let fd = (total_energy(&plus, &model, &options.electronic)
+                        - total_energy(&minus, &model, &options.electronic))
+                        / (2.0 * h);
+                    println!(
+                        "  dE/deps[{c}][{b}] analytic {:+.9e} fd {fd:+.9e} diff {:+.3e}",
+                        strain[c][b],
+                        strain[c][b] - fd
+                    );
+                }
+            }
+            let analytic = lattice_gradient_from_strain_derivative(&lattice, strain);
+            for i in 0..3 {
+                for c in 0..3 {
+                    let plus = system_on(shifted_cell(cell, i, c, h), &fracs);
+                    let minus = system_on(shifted_cell(cell, i, c, -h), &fracs);
+                    let fd = (total_energy(&plus, &model, &options.electronic)
+                        - total_energy(&minus, &model, &options.electronic))
+                        / (2.0 * h);
+                    println!(
+                        "  dE/da[{i}][{c}]   analytic {:+.9e} fd {fd:+.9e} diff {:+.3e}",
+                        analytic[i][c],
+                        analytic[i][c] - fd
+                    );
+                }
+            }
+        }
+    }
 }

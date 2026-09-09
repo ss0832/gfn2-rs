@@ -49,6 +49,35 @@ fn registry() -> &'static Mutex<HashMap<&'static str, Stat>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Aggregated statistics for [`event`] values (counter-style diagnostics such
+/// as pair/triple counts). Numeric details fold into (sum, max); non-numeric
+/// ones only count occurrences.
+#[derive(Default, Clone, Copy)]
+struct EventStat {
+    count: u64,
+    numeric: u64,
+    sum: f64,
+    max: f64,
+}
+
+fn event_registry() -> &'static Mutex<HashMap<&'static str, EventStat>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<&'static str, EventStat>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_event(label: &'static str, value: Option<f64>) {
+    let mut reg = event_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let stat = reg.entry(label).or_default();
+    stat.count += 1;
+    if let Some(v) = value {
+        if stat.numeric == 0 || v > stat.max {
+            stat.max = v;
+        }
+        stat.numeric += 1;
+        stat.sum += v;
+    }
+}
+
 fn record(label: &'static str, ns: u128) {
     // Recover from a poisoned lock so a panic in one scope never disables
     // profiling for the rest of the run.
@@ -68,10 +97,24 @@ pub fn scope(label: &'static str) -> Scope {
     }
 }
 
+/// Record a counter-style diagnostic (pair counts, worker counts, ...).
+///
+/// Aggregated into the summary table instead of printed per call: some call
+/// sites sit inside per-SCC-iteration hot loops, and the old per-call
+/// `eprintln!` serialized every rayon worker on the stderr lock — flooding the
+/// log AND inflating the *enclosing* profile scopes by the write/wait time
+/// (measured as ~88 ms/iteration attributed to `electronic.scf.d4_energy_potential`
+/// that no sub-scope could account for). Per-call lines are still available
+/// under `GFN2_PROFILE_TRACE=1`.
 pub fn event(label: &'static str, detail: impl std::fmt::Display) {
-    if enabled() {
+    if !enabled() {
+        return;
+    }
+    if trace_cached() {
         eprintln!("profile_event\t{label}\t{detail}");
     }
+    let text = detail.to_string();
+    record_event(label, text.trim().parse::<f64>().ok());
 }
 
 pub struct Scope {
@@ -89,6 +132,25 @@ impl Drop for Scope {
             record(self.label, ns);
         }
     }
+}
+
+/// Drop every accumulated scope statistic.
+///
+/// Used by the opt-in benchmarks (`crate::hessian::perf`) so that each measured
+/// system prints its own breakdown instead of a running total across the whole
+/// test binary. No-op unless `GFN2_PROFILE` is enabled.
+pub fn reset() {
+    if !enabled() {
+        return;
+    }
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    event_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 /// Print the aggregated profile summary to stderr (sorted by total time).
@@ -134,6 +196,33 @@ pub fn report() {
         "(summed scope time = {grand_total_ms:.3} ms across {} scopes; nested scopes overlap, so this exceeds wall time)",
         rows.len()
     );
+    let events: Vec<(&'static str, EventStat)> = {
+        let reg = event_registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.iter().map(|(k, v)| (*k, *v)).collect()
+    };
+    if !events.is_empty() {
+        let mut rows = events;
+        rows.sort_by(|a, b| b.1.count.cmp(&a.1.count));
+        eprintln!();
+        eprintln!("=== GFN2 profile events — sorted by call count ===");
+        eprintln!(
+            "{:<52} {:>9} {:>13} {:>12}",
+            "event", "calls", "mean_value", "max_value"
+        );
+        for (label, s) in &rows {
+            if s.numeric > 0 {
+                eprintln!(
+                    "{:<52} {:>9} {:>13.2} {:>12.1}",
+                    label,
+                    s.count,
+                    s.sum / s.numeric as f64,
+                    s.max
+                );
+            } else {
+                eprintln!("{:<52} {:>9} {:>13} {:>12}", label, s.count, "-", "-");
+            }
+        }
+    }
 }
 
 /// Guard that prints the profile [`report`] when dropped.

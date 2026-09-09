@@ -144,7 +144,9 @@ fn repulsion_forces_virial(
     for_each_unique_short_range_pair(system, cutoff, |pair| {
         let (pair_e, d_pair) = repulsion_pair_derivative(
             model,
+            pair.i,
             system.atoms[pair.i].z,
+            pair.j,
             system.atoms[pair.j].z,
             pair.r,
         )?;
@@ -160,9 +162,16 @@ fn repulsion_forces_virial(
     Ok((energy, forces, virial))
 }
 
-fn repulsion_pair_derivative(model: &Gfn2PbcModel, za: u8, zb: u8, r: f64) -> Result<(f64, f64)> {
-    let a = model.params.element(za)?;
-    let b = model.params.element(zb)?;
+fn repulsion_pair_derivative(
+    model: &Gfn2PbcModel,
+    ia: usize,
+    za: u8,
+    ib: usize,
+    zb: u8,
+    r: f64,
+) -> Result<(f64, f64)> {
+    let a = model.params.element_for_atom(ia, za)?;
+    let b = model.params.element_for_atom(ib, zb)?;
     let alpha = (a.repa * b.repa).sqrt();
     let zeff = a.repb * b.repb;
     let kexp = if za <= 2 && zb <= 2 {
@@ -184,12 +193,12 @@ fn scc_forces_virial(
     charges: &[f64],
 ) -> Result<(f64, Vec<Vec3>, [[f64; 3]; 3])> {
     match periodic_dimensionality(system.lattice.as_ref()) {
-        PeriodicDimensionality::ThreeD | PeriodicDimensionality::TwoD { .. } => {
+        PeriodicDimensionality::ThreeD
+        | PeriodicDimensionality::TwoD { .. }
+        | PeriodicDimensionality::OneD { .. } => {
             periodic_scc_forces_virial(system, model, charges)
         }
-        PeriodicDimensionality::OneD | PeriodicDimensionality::ZeroD => {
-            direct_scc_forces_virial(system, model, charges)
-        }
+        PeriodicDimensionality::ZeroD => direct_scc_forces_virial(system, model, charges),
     }
 }
 
@@ -204,8 +213,14 @@ fn direct_scc_forces_virial(
     let mut forces = vec![Vec3::zero(); system.atoms.len()];
     let mut virial = [[0.0_f64; 3]; 3];
     for_each_unique_short_range_pair(system, cutoff, |pair| {
-        let eta_i = model.params.element(system.atoms[pair.i].z)?.gam;
-        let eta_j = model.params.element(system.atoms[pair.j].z)?.gam;
+        let eta_i = model
+            .params
+            .element_for_atom(pair.i, system.atoms[pair.i].z)?
+            .gam;
+        let eta_j = model
+            .params
+            .element_for_atom(pair.j, system.atoms[pair.j].z)?
+            .gam;
         let gamma = klopman_ohno_gamma(eta_i, eta_j, pair.r, gexp);
         let dgamma = klopman_ohno_derivative(eta_i, eta_j, pair.r, gexp);
         let qq = charges[pair.i] * charges[pair.j];
@@ -246,8 +261,14 @@ fn periodic_scc_forces_virial(
     ) && (gexp - 2.0).abs() <= 1.0e-10;
 
     for_each_unique_short_range_pair(system, model.cutoffs.scc_short_range, |pair| {
-        let eta_i = model.params.element(system.atoms[pair.i].z)?.gam;
-        let eta_j = model.params.element(system.atoms[pair.j].z)?.gam;
+        let eta_i = model
+            .params
+            .element_for_atom(pair.i, system.atoms[pair.i].z)?
+            .gam;
+        let eta_j = model
+            .params
+            .element_for_atom(pair.j, system.atoms[pair.j].z)?
+            .gam;
         let coeff = if subtract_r3 {
             atom_r3_coefficient(eta_i, eta_j, gexp)
         } else {
@@ -282,7 +303,8 @@ fn periodic_scc_forces_virial(
         let gammas = system
             .atoms
             .iter()
-            .map(|atom| model.params.element(atom.z).map(|e| e.gam))
+            .enumerate()
+            .map(|(i, atom)| model.params.element_for_atom(i, atom.z).map(|e| e.gam))
             .collect::<Result<Vec<_>>>()?;
         let r3 = r3_pair_ewald_forces_stress_3d_with_coeff(
             lattice,
@@ -305,8 +327,8 @@ fn onsite_scc_energy(
     charges: &[f64],
 ) -> Result<f64> {
     let mut energy = 0.0;
-    for (atom, &q) in system.atoms.iter().zip(charges.iter()) {
-        energy += 0.5 * model.params.element(atom.z)?.gam * q * q;
+    for (i, (atom, &q)) in system.atoms.iter().zip(charges.iter()).enumerate() {
+        energy += 0.5 * model.params.element_for_atom(i, atom.z)?.gam * q * q;
     }
     Ok(energy)
 }

@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 from ase import Atoms
 from gfn2_rs.ase import GFN2RSCalculator
 

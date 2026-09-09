@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::error::{Gfn2Error, Result};
 use crate::math::{reciprocal_vectors_2pi, Mat3, Vec3};
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::rc::Rc;
 
 const DET_EPS: f64 = 1.0e-14;
 const RANGE_EPS: f64 = 1.0e-12;
@@ -15,11 +16,18 @@ struct LatticeListCacheKey {
     include_zero: bool,
 }
 
-static IMAGE_OFFSET_CACHE: OnceLock<Mutex<HashMap<LatticeListCacheKey, Vec<ImageOffset>>>> =
-    OnceLock::new();
-static RECIPROCAL_VECTOR_CACHE: OnceLock<
-    Mutex<HashMap<LatticeListCacheKey, Vec<([i32; 3], Vec3)>>>,
-> = OnceLock::new();
+// PER THREAD, not process-global. Both lists are consulted from inside the
+// per-SCC-iteration periodic sums, and a shared `Mutex<HashMap>` made every
+// rayon worker queue on one lock just to read its own entry. The lists are
+// pure functions of (cell, periodicity, cutoff), so a per-thread copy is
+// observationally identical; the memory cost is bounded by the handful of
+// distinct cutoffs a calculation uses.
+thread_local! {
+    static IMAGE_OFFSET_CACHE: RefCell<HashMap<LatticeListCacheKey, Rc<[ImageOffset]>>> =
+        RefCell::new(HashMap::new());
+    static RECIPROCAL_VECTOR_CACHE: RefCell<HashMap<LatticeListCacheKey, Rc<[([i32; 3], Vec3)]>>> =
+        RefCell::new(HashMap::new());
+}
 
 fn cache_key(
     cell: Mat3,
@@ -254,7 +262,15 @@ impl Lattice {
         for axis in 0..3 {
             if self.periodic[axis] {
                 let h = self.plane_height(axis).max(RANGE_EPS);
-                range[axis] = (cutoff / h).ceil() as i32 + 1;
+                // `Lattice::new` only rejects |det| < DET_EPS, so a cell can be
+                // accepted with a plane height near RANGE_EPS; `cutoff / h` then
+                // exceeds `i32::MAX`. The float->int cast saturates, but the
+                // `+ 1` on the saturated value wraps to `i32::MIN` in a release
+                // build (and panics under debug assertions), turning the image
+                // loop below into a single garbage offset. Saturate instead:
+                // for every non-degenerate cell this is the same value as
+                // `... as i32 + 1`, bit for bit.
+                range[axis] = ((cutoff / h).ceil() as i32).saturating_add(1);
             }
         }
         range
@@ -262,16 +278,11 @@ impl Lattice {
 
     pub fn image_offsets(&self, cutoff: f64) -> Vec<ImageOffset> {
         let key = cache_key(self.cell, self.periodic, cutoff, false);
-        let cache = IMAGE_OFFSET_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some(cached) = cache
-            .lock()
-            .expect("image offset cache poisoned")
-            .get(&key)
-            .cloned()
-        {
-            return cached;
+        if let Some(cached) = IMAGE_OFFSET_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+            return cached.to_vec();
         }
 
+        // Built OUTSIDE the borrow: `translation` must not re-enter the cache.
         let range = self.image_ranges(cutoff);
         let mut out = Vec::new();
         for i in -range[0]..=range[0] {
@@ -288,10 +299,9 @@ impl Lattice {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.n.cmp(&b.n))
         });
-        cache
-            .lock()
-            .expect("image offset cache poisoned")
-            .insert(key, out.clone());
+        IMAGE_OFFSET_CACHE.with(|c| {
+            c.borrow_mut().insert(key, Rc::from(out.as_slice()));
+        });
         out
     }
 
@@ -315,14 +325,8 @@ impl Lattice {
         include_zero: bool,
     ) -> Vec<([i32; 3], Vec3)> {
         let key = cache_key(self.cell, self.periodic, cutoff, include_zero);
-        let cache = RECIPROCAL_VECTOR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some(cached) = cache
-            .lock()
-            .expect("reciprocal vector cache poisoned")
-            .get(&key)
-            .cloned()
-        {
-            return cached;
+        if let Some(cached) = RECIPROCAL_VECTOR_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+            return cached.to_vec();
         }
 
         let recip = self.reciprocal_vectors_2pi();
@@ -350,10 +354,9 @@ impl Lattice {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.0.cmp(&b.0))
         });
-        cache
-            .lock()
-            .expect("reciprocal vector cache poisoned")
-            .insert(key, out.clone());
+        RECIPROCAL_VECTOR_CACHE.with(|c| {
+            c.borrow_mut().insert(key, Rc::from(out.as_slice()));
+        });
         out
     }
 
@@ -363,6 +366,36 @@ impl Lattice {
     }
 }
 
+/// Zero every stress component that involves a non-periodic axis.
+///
+/// Stress is the strain derivative divided by the cell volume, and along a
+/// vacuum axis both halves of that are meaningless: the derivative measures
+/// what happens when the vacuum is stretched, and the volume it is divided by
+/// is whatever vacuum thickness the input file happened to choose. Reporting
+/// such a component invites a cell optimizer to relax the vacuum, which is not
+/// a physical degree of freedom of a slab or a wire.
+///
+/// The raw 3x3 tensor stays available on the gradient result; this is a
+/// reporting filter, applied where the number leaves the crate. A fully
+/// periodic cell passes through unchanged, and a molecule has no stress to
+/// mask.
+pub fn mask_stress_to_periodic_axes(
+    stress: [[f64; 3]; 3],
+    periodic: [bool; 3],
+) -> ([[f64; 3]; 3], bool) {
+    let mut out = stress;
+    let mut masked = false;
+    for (a, row) in out.iter_mut().enumerate() {
+        for (b, value) in row.iter_mut().enumerate() {
+            if !periodic[a] || !periodic[b] {
+                masked |= *value != 0.0;
+                *value = 0.0;
+            }
+        }
+    }
+    (out, masked)
+}
+
 pub fn reciprocal_index_ranges_from_basis(basis: [Vec3; 3], cutoff: f64) -> [i32; 3] {
     let mut range = [0_i32; 3];
     if cutoff <= 0.0 {
@@ -370,7 +403,11 @@ pub fn reciprocal_index_ranges_from_basis(basis: [Vec3; 3], cutoff: f64) -> [i32
     }
     for axis in 0..3 {
         let h = basis_plane_height(basis, axis).max(RANGE_EPS);
-        range[axis] = (cutoff / h).ceil() as i32 + 1;
+        // Saturating for the same reason as `Lattice::image_ranges`: a
+        // near-degenerate reciprocal basis drives `cutoff / h` past `i32::MAX`,
+        // where a plain `+ 1` wraps to `i32::MIN`. Identical for every
+        // non-degenerate basis.
+        range[axis] = ((cutoff / h).ceil() as i32).saturating_add(1);
     }
     range
 }
@@ -385,5 +422,50 @@ fn basis_plane_height(basis: [Vec3; 3], axis: usize) -> f64 {
         1 => volume / c.cross(a).norm().max(RANGE_EPS),
         2 => volume / a.cross(b).norm().max(RANGE_EPS),
         _ => unreachable!("axis must be 0..3"),
+    }
+}
+
+#[cfg(test)]
+mod stress_mask_tests {
+    use super::*;
+
+    /// A fully periodic cell keeps every component; a slab keeps only the
+    /// block spanned by its periodic axes.
+    #[test]
+    fn masking_keeps_only_the_periodic_block() {
+        let stress = [[1.0, 2.0, 3.0], [2.0, 4.0, 5.0], [3.0, 5.0, 6.0]];
+        let (kept, masked) = mask_stress_to_periodic_axes(stress, [true, true, true]);
+        assert_eq!(kept, stress, "a crystal is unchanged");
+        assert!(!masked);
+
+        // Slab periodic in x and y: only the 2x2 xy block survives.
+        let (slab, masked) = mask_stress_to_periodic_axes(stress, [true, true, false]);
+        assert!(masked);
+        assert_eq!(
+            slab,
+            [[1.0, 2.0, 0.0], [2.0, 4.0, 0.0], [0.0, 0.0, 0.0]],
+            "every component touching z must be zero"
+        );
+
+        // Wire periodic in x: only xx survives.
+        let (wire, _) = mask_stress_to_periodic_axes(stress, [true, false, false]);
+        assert_eq!(wire, [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]);
+
+        // A molecule has no periodic axis and therefore no stress.
+        let (none, _) = mask_stress_to_periodic_axes(stress, [false; 3]);
+        assert_eq!(none, [[0.0; 3]; 3]);
+    }
+
+    /// The flag reports whether anything was actually removed, not merely
+    /// whether a mask was applied: a slab whose vacuum-axis components are
+    /// already zero has nothing to warn about.
+    #[test]
+    fn the_masked_flag_tracks_removed_values_not_the_mask_shape() {
+        let clean = [[1.0, 2.0, 0.0], [2.0, 4.0, 0.0], [0.0, 0.0, 0.0]];
+        let (out, masked) = mask_stress_to_periodic_axes(clean, [true, true, false]);
+        assert_eq!(out, clean);
+        assert!(!masked, "nothing non-zero was removed");
+        let dirty = [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0e-18]];
+        assert!(mask_stress_to_periodic_axes(dirty, [true, true, false]).1);
     }
 }

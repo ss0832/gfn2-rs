@@ -315,7 +315,7 @@ checksum = "d2c81fb5260e37854d09d5c87183309fd8c555b75289427884b25660bc87a85e"
 
 [[package]]
 name = "gfn2-rs"
-version = "0.4.5"
+version = "0.6.1"
 dependencies = [
  "faer",
  "libm",

@@ -158,6 +158,25 @@ impl Gfn2PbcModel {
         }
     }
 
+    /// The same model settings as `template`, carrying `params` instead of
+    /// the template's own.
+    ///
+    /// The obvious spelling - `let mut m = template.clone(); m.params = p;` -
+    /// clones the template's `Gfn2Parameters` (86 element blocks and three
+    /// string-keyed maps) only to drop it on the next line. That sits on the
+    /// NN-xTB per-probe path, where the frozen-orbital head gradients build
+    /// one overlaid model per head component per structure, so the wasted
+    /// clone is paid tens of thousands of times per training epoch. Everything
+    /// copied here instead is plain `Copy` configuration.
+    pub fn with_params(template: &Self, params: Gfn2Parameters) -> Self {
+        Self {
+            params,
+            cutoffs: template.cutoffs,
+            ewald: template.ewald,
+            pbc_electrostatics: template.pbc_electrostatics,
+        }
+    }
+
     pub fn with_cutoffs(mut self, cutoffs: Cutoffs) -> Self {
         self.cutoffs = cutoffs;
         self.ewald = EwaldOptions::from_real_cutoff(cutoffs.scc_short_range);
@@ -194,8 +213,13 @@ impl Gfn2PbcModel {
     pub fn repulsion_energy(&self, system: &PeriodicSystem) -> Result<f64> {
         let mut energy = 0.0;
         for_each_unique_short_range_pair(system, self.cutoffs.repulsion, |pair| {
-            energy +=
-                self.repulsion_pair(system.atoms[pair.i].z, system.atoms[pair.j].z, pair.r)?;
+            energy += self.repulsion_pair(
+                pair.i,
+                system.atoms[pair.i].z,
+                pair.j,
+                system.atoms[pair.j].z,
+                pair.r,
+            )?;
             Ok(())
         })?;
         Ok(energy)
@@ -206,7 +230,9 @@ impl Gfn2PbcModel {
         let mut forces = vec![Vec3::zero(); system.atoms.len()];
         for_each_unique_short_range_pair(system, self.cutoffs.repulsion, |pair| {
             let (value, df_dr) = self.repulsion_pair_with_derivative(
+                pair.i,
                 system.atoms[pair.i].z,
+                pair.j,
                 system.atoms[pair.j].z,
                 pair.r,
             )?;
@@ -221,13 +247,23 @@ impl Gfn2PbcModel {
         Ok((energy, forces))
     }
 
-    pub fn repulsion_pair(&self, za: u8, zb: u8, r: f64) -> Result<f64> {
-        Ok(self.repulsion_pair_with_derivative(za, zb, r)?.0)
+    /// Repulsion energy of one atom pair. `ia`/`ib` are the atom indices in the
+    /// current geometry; they select the per-atom block when an experimental
+    /// NN-xTB overlay is installed and are ignored otherwise.
+    pub fn repulsion_pair(&self, ia: usize, za: u8, ib: usize, zb: u8, r: f64) -> Result<f64> {
+        Ok(self.repulsion_pair_with_derivative(ia, za, ib, zb, r)?.0)
     }
 
-    fn repulsion_pair_with_derivative(&self, za: u8, zb: u8, r: f64) -> Result<(f64, f64)> {
-        let a = self.params.element(za)?;
-        let b = self.params.element(zb)?;
+    fn repulsion_pair_with_derivative(
+        &self,
+        ia: usize,
+        za: u8,
+        ib: usize,
+        zb: u8,
+        r: f64,
+    ) -> Result<(f64, f64)> {
+        let a = self.params.element_for_atom(ia, za)?;
+        let b = self.params.element_for_atom(ib, zb)?;
         let alpha = (a.repa * b.repa).sqrt();
         let zeff = a.repb * b.repb;
         let kexp = if za <= 2 && zb <= 2 {
@@ -257,7 +293,15 @@ impl Gfn2PbcModel {
             PeriodicDimensionality::TwoD { .. } => {
                 self.periodic_klopman_ohno_energy(system, charges, false)
             }
-            _ => self.direct_klopman_ohno_energy(system, charges),
+            // A wire takes the same split as a slab: exact Coulomb lattice sum
+            // plus a truncated short-range residual.  The r^-3 generalized
+            // Ewald is 3D-only, and unlike in 3D it is not needed here: summed
+            // along one axis, r^-3 converges absolutely like 1/n^3, so the
+            // residual's own cutoff already handles it.
+            PeriodicDimensionality::OneD { .. } => {
+                self.periodic_klopman_ohno_energy(system, charges, false)
+            }
+            PeriodicDimensionality::ZeroD => self.direct_klopman_ohno_energy(system, charges),
         }
     }
 
@@ -265,8 +309,14 @@ impl Gfn2PbcModel {
         let mut energy = self.onsite_charge_energy(system, charges)?;
         let gexp = self.params.required_global("alphaj")?;
         for_each_unique_short_range_pair(system, self.cutoffs.scc_short_range, |pair| {
-            let eta_i = self.params.element(system.atoms[pair.i].z)?.gam;
-            let eta_j = self.params.element(system.atoms[pair.j].z)?.gam;
+            let eta_i = self
+                .params
+                .element_for_atom(pair.i, system.atoms[pair.i].z)?
+                .gam;
+            let eta_j = self
+                .params
+                .element_for_atom(pair.j, system.atoms[pair.j].z)?
+                .gam;
             energy +=
                 charges[pair.i] * charges[pair.j] * klopman_ohno_gamma(eta_i, eta_j, pair.r, gexp);
             Ok(())
@@ -299,8 +349,8 @@ impl Gfn2PbcModel {
 
     fn onsite_charge_energy(&self, system: &PeriodicSystem, charges: &[f64]) -> Result<f64> {
         let mut energy = 0.0;
-        for (atom, &q) in system.atoms.iter().zip(charges.iter()) {
-            energy += 0.5 * self.params.element(atom.z)?.gam * q * q;
+        for (i, (atom, &q)) in system.atoms.iter().zip(charges.iter()).enumerate() {
+            energy += 0.5 * self.params.element_for_atom(i, atom.z)?.gam * q * q;
         }
         Ok(energy)
     }
@@ -314,8 +364,14 @@ impl Gfn2PbcModel {
         let gexp = self.params.required_global("alphaj")?;
         let mut energy = 0.0;
         for_each_unique_short_range_pair(system, self.cutoffs.scc_short_range, |pair| {
-            let eta_i = self.params.element(system.atoms[pair.i].z)?.gam;
-            let eta_j = self.params.element(system.atoms[pair.j].z)?.gam;
+            let eta_i = self
+                .params
+                .element_for_atom(pair.i, system.atoms[pair.i].z)?
+                .gam;
+            let eta_j = self
+                .params
+                .element_for_atom(pair.j, system.atoms[pair.j].z)?
+                .gam;
             let mut long = 1.0 / pair.r;
             if subtract_r3_tail {
                 long += atom_r3_coefficient(eta_i, eta_j, gexp) / (pair.r * pair.r * pair.r);
@@ -341,7 +397,8 @@ impl Gfn2PbcModel {
         let gammas = system
             .atoms
             .iter()
-            .map(|atom| self.params.element(atom.z).map(|e| e.gam))
+            .enumerate()
+            .map(|(i, atom)| self.params.element_for_atom(i, atom.z).map(|e| e.gam))
             .collect::<Result<Vec<_>>>()?;
         Ok(r3_pair_ewald_energy_3d_with_coeff(
             lattice,

@@ -11,6 +11,43 @@
 //! Model reference: T. Froitzheim, M. Mueller, A. Hansen, S. Grimme,
 //! *J. Chem. Phys.* **162**, 214109 (2025), DOI 10.1063/5.0268978.
 //!
+//! Upstream notices (verbatim; both upstreams carry no copyright line and no
+//! NOTICE file, so these headers are the complete Apache-2.0 § 4(b)
+//! attribution; see `NOTICE` § 4-5 and `LICENSES/Apache-2.0.txt`):
+//!
+//! ```text
+//! ! This file is part of multicharge.
+//! ! SPDX-Identifier: Apache-2.0
+//! !
+//! ! Licensed under the Apache License, Version 2.0 (the "License");
+//! ! you may not use this file except in compliance with the License.
+//! ! You may obtain a copy of the License at
+//! !
+//! !     http://www.apache.org/licenses/LICENSE-2.0
+//! !
+//! ! Unless required by applicable law or agreed to in writing, software
+//! ! distributed under the License is distributed on an "AS IS" BASIS,
+//! ! WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//! ! See the License for the specific language governing permissions and
+//! ! limitations under the License.
+//! ```
+//!
+//! ```text
+//! ! This file is part of mctc-lib.
+//! !
+//! ! Licensed under the Apache License, Version 2.0 (the "License");
+//! ! you may not use this file except in compliance with the License.
+//! ! You may obtain a copy of the License at
+//! !
+//! !     http://www.apache.org/licenses/LICENSE-2.0
+//! !
+//! ! Unless required by applicable law or agreed to in writing, software
+//! ! distributed under the License is distributed on an "AS IS" BASIS,
+//! ! WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//! ! See the License for the specific language governing permissions and
+//! ! limitations under the License.
+//! ```
+//!
 //! # Solver
 //! The charge equations form a symmetric, *indefinite* saddle-point (KKT)
 //! system enforcing the total-charge constraint. The charges `q` are solved by
@@ -149,6 +186,13 @@ fn cn_dcount(r: f64, rc: f64) -> f64 {
     let rcn = rc.powf(NORM_EXP);
     let arg = CN_KCN * (r - rc) / rcn;
     -(CN_KCN * (-arg * arg).exp()) / (sqrtpi() * rcn)
+}
+
+/// Second derivative of the counting function w.r.t. distance `r`.
+fn cn_ddcount(r: f64, rc: f64) -> f64 {
+    let rcn = rc.powf(NORM_EXP);
+    let arg = CN_KCN * (r - rc) / rcn;
+    2.0 * CN_KCN * CN_KCN * arg * (-arg * arg).exp() / (sqrtpi() * rcn * rcn)
 }
 
 /// Coordination numbers and their Cartesian derivatives (`dcn[a][b]` =
@@ -435,6 +479,543 @@ pub fn eeqbc_charges(system: &PeriodicSystem, total_charge: f64) -> Result<Eeqbc
     Ok(EeqbcCharges { q, energy })
 }
 
+// ---------------------------------------------------------------------------
+// Cartesian charge derivatives
+// ---------------------------------------------------------------------------
+
+/// Geometry-derivative context shared by the first- and second-order charge
+/// derivative routines: the assembled EEQ-BC system plus the two coordination
+/// numbers and their Cartesian gradients that every chain rule runs through.
+///
+/// The whole geometry dependence of `A` and `xvec` factors through exactly
+/// three things: the pair distances `r_ij`, the plain coordination numbers
+/// `cn_i` (which set the charge widths `radi_i`, LINEARLY) and the EN-weighted
+/// coordination numbers `u_i` (which set `qloc_i`, also linearly). Both
+/// derivative orders below are organized around that factorization.
+struct DerivContext {
+    p: AtomParams,
+    /// `dcn[i][b] = d cn_i / d R_b`.
+    dcn: Vec<Vec<Vec3>>,
+    /// `dqloc[i][b] = d u_i / d R_b` (`qloc = u + Q/n`, so the constant drops).
+    dqloc: Vec<Vec<Vec3>>,
+    qloc: Vec<f64>,
+    asm: Assembled,
+}
+
+fn deriv_context(system: &PeriodicSystem, total_charge: f64) -> Result<DerivContext> {
+    let n = system.atoms.len();
+    let p = AtomParams::build(system)?;
+    let (cn, dcn) = coordination(system, &p, false, true);
+    let (cn_en, dqloc) = coordination(system, &p, true, true);
+    let qloc: Vec<f64> = cn_en.iter().map(|c| c + total_charge / n as f64).collect();
+    let asm = assemble(system, &p, &cn, &qloc, total_charge);
+    Ok(DerivContext {
+        p,
+        dcn,
+        dqloc,
+        qloc,
+        asm,
+    })
+}
+
+#[inline]
+fn put_col(arr: &mut [f64], ncol: usize, k: usize, b: usize, c: usize, val: f64) {
+    arr[k * ncol + 3 * b + c] += val;
+}
+
+/// `d xvec / d R_(b,c)` for every Cartesian column, as an `n1 x 3n` row-major
+/// array: `cmat * d(xtmp)` (the CN / `qloc` dependence) plus `d(cmat) * xtmp`
+/// (the bond-capacitor geometry).
+fn assemble_dxvec(system: &PeriodicSystem, ctx: &DerivContext) -> Vec<f64> {
+    let n = system.atoms.len();
+    let n1 = ctx.asm.n1;
+    let ncol = 3 * n;
+    let p = &ctx.p;
+    let cmat = &ctx.asm.cmat;
+    let xtmp = &ctx.asm.xtmp;
+    let mut dx = vec![0.0; n1 * ncol];
+    for k in 0..n {
+        for j in 0..n {
+            let ckj = cmat[k * n1 + j];
+            if ckj == 0.0 {
+                continue;
+            }
+            for b in 0..n {
+                for c in 0..3 {
+                    put_col(
+                        &mut dx,
+                        ncol,
+                        k,
+                        b,
+                        c,
+                        ckj * (p.kcnchi[j] * comp(ctx.dcn[j][b], c)
+                            + p.kqchi[j] * comp(ctx.dqloc[j][b], c)),
+                    );
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        for j in 0..i {
+            let dg = dcpair_dri(system, p, i, j);
+            for c in 0..3 {
+                let dgc = comp(dg, c);
+                let xi = (-xtmp[j] + xtmp[i]) * dgc;
+                put_col(&mut dx, ncol, i, i, c, xi);
+                put_col(&mut dx, ncol, i, j, c, -xi);
+                let xj = (-xtmp[i] + xtmp[j]) * dgc;
+                put_col(&mut dx, ncol, j, i, c, xj);
+                put_col(&mut dx, ncol, j, j, c, -xj);
+            }
+        }
+    }
+    dx
+}
+
+/// `(dA/dR_(b,c)) v` for every Cartesian column, as an `n1 x 3n` row-major
+/// array.
+///
+/// The walk is LINEAR in `v`, which is what lets the second-derivative path
+/// reuse it: with `v = q` it is the right-hand side of the charge Jacobian,
+/// and with `v = z` (the adjoint of the charge potential) it is exactly the
+/// `z^T (dA/dR_b)` row vector the `2 dA dq` cross term contracts against.
+/// `A` is symmetric and its bordered row/column is constant, so `dA` has a
+/// zero border and `(dA v)` never reads `v[n]`.
+fn assemble_da_times(system: &PeriodicSystem, ctx: &DerivContext, v: &[f64]) -> Vec<f64> {
+    let n = system.atoms.len();
+    let n1 = ctx.asm.n1;
+    let ncol = 3 * n;
+    let p = &ctx.p;
+    let cmat = &ctx.asm.cmat;
+    let radi = &ctx.asm.radi;
+    let dradi = &ctx.asm.dradi_dcn;
+    let mut dav = vec![0.0; n1 * ncol];
+    for i in 0..n {
+        for j in 0..i {
+            let rvec = system.atoms[i].position - system.atoms[j].position;
+            let r = rvec.norm();
+            let gam = 1.0 / (radi[i] * radi[i] + radi[j] * radi[j]).sqrt();
+            let arg = (gam * r).powi(2);
+            let w = erf(r * gam) / r;
+            let dwr = 2.0 * gam * (-arg).exp() / (sqrtpi() * r * r) - erf(r * gam) / (r * r * r);
+            let dwg = 2.0 * (-arg).exp() / sqrtpi();
+            let cij = cmat[i * n1 + j];
+            let dgcp = dcpair_dri(system, p, i, j);
+            for c in 0..3 {
+                let dgc = comp(dgcp, c);
+                let da_geo = dwr * comp(rvec, c) * cij + w * (-dgc);
+                put_col(&mut dav, ncol, i, i, c, da_geo * v[j]);
+                put_col(&mut dav, ncol, i, j, c, -da_geo * v[j]);
+                put_col(&mut dav, ncol, j, i, c, da_geo * v[i]);
+                put_col(&mut dav, ncol, j, j, c, -da_geo * v[i]);
+            }
+            let dgam_i = -gam.powi(3) * radi[i] * dradi[i];
+            let dgam_j = -gam.powi(3) * radi[j] * dradi[j];
+            let coef = dwg * cij;
+            for b in 0..n {
+                for c in 0..3 {
+                    let dgam_b =
+                        dgam_i * comp(ctx.dcn[i][b], c) + dgam_j * comp(ctx.dcn[j][b], c);
+                    let da = coef * dgam_b;
+                    put_col(&mut dav, ncol, i, b, c, da * v[j]);
+                    put_col(&mut dav, ncol, j, b, c, da * v[i]);
+                }
+            }
+        }
+        let h = p.eta[i] + p.kqeta[i] * ctx.qloc[i] + sqrt2pi() / radi[i];
+        let cii = cmat[i * n1 + i];
+        for b in 0..n {
+            for c in 0..3 {
+                let dh = p.kqeta[i] * comp(ctx.dqloc[i][b], c)
+                    - (sqrt2pi() / (radi[i] * radi[i])) * dradi[i] * comp(ctx.dcn[i][b], c);
+                put_col(&mut dav, ncol, i, b, c, dh * cii * v[i]);
+            }
+        }
+        for m in 0..n {
+            if m == i {
+                continue;
+            }
+            let dg = dcpair_dri(system, p, i, m);
+            for c in 0..3 {
+                let dcp = comp(dg, c);
+                put_col(&mut dav, ncol, i, i, c, h * dcp * v[i]);
+                put_col(&mut dav, ncol, i, m, c, h * (-dcp) * v[i]);
+            }
+        }
+    }
+    dav
+}
+
+/// Add one pair's radial second-derivative block to a `3n x 3n` Hessian:
+/// `f2 u u^T + (f1/r)(I - u u^T)` with the `(i,i)/(j,j) = +`, `(i,j)/(j,i) = -`
+/// sign pattern of a function of `|R_i - R_j|` whose first and second radial
+/// derivatives are `f1` and `f2`.
+fn add_pair_block(h: &mut [f64], ndim: usize, i: usize, j: usize, u: Vec3, r: f64, f1: f64, f2: f64) {
+    if f1 == 0.0 && f2 == 0.0 {
+        return;
+    }
+    let uc = [u.x, u.y, u.z];
+    let inv_r = f1 / r;
+    for a in 0..3 {
+        for b in 0..3 {
+            let delta = if a == b { 1.0 } else { 0.0 };
+            let t = f2 * uc[a] * uc[b] + inv_r * (delta - uc[a] * uc[b]);
+            if t == 0.0 {
+                continue;
+            }
+            h[(3 * i + a) * ndim + 3 * i + b] += t;
+            h[(3 * j + a) * ndim + 3 * j + b] += t;
+            h[(3 * i + a) * ndim + 3 * j + b] -= t;
+            h[(3 * j + a) * ndim + 3 * i + b] -= t;
+        }
+    }
+}
+
+/// `d^2 / dR^2 [ z^T A(R) q - z^T xvec(R) ]` (`3n x 3n`, row-major) with `z`
+/// and `q` held FIXED.
+///
+/// This is the whole second-derivative content the implicit differentiation
+/// needs: contracting the second derivative of the linear system against fixed
+/// vectors turns a rank-3 tensor into the Hessian of a SCALAR, which is what
+/// makes the closed form tractable. Writing `c_ij` for the bond capacitance,
+/// `W_ij = erf(r gamma)/r` for the screened Coulomb kernel and dropping the
+/// constant bordered rows,
+///
+/// ```text
+/// z^T A q - z^T x = sum_{i>j} c(r_ij) [ D_ij W(r_ij, gamma_ij) + B_ij ] + const
+/// D_ij = -(z_i q_j + z_j q_i)
+/// B_ij = z_i q_i h_i + z_j q_j h_j - (z_i - z_j)(xtmp_i - xtmp_j)
+/// ```
+///
+/// so every pair term is a function of ONE distance and FOUR collective
+/// scalars `(cn_i, cn_j, u_i, u_j)`. `gamma` and `h` reach the geometry only
+/// through `radi(cn)`, and `xtmp` only through `cn` and `u`, both linearly —
+/// so `B` is separable and `d2B/dcn du = d2B/du du = 0`.
+fn bilinear_hessian(
+    system: &PeriodicSystem,
+    ctx: &DerivContext,
+    z: &[f64],
+    q: &[f64],
+) -> Vec<f64> {
+    let n = system.atoms.len();
+    let ndim = 3 * n;
+    let p = &ctx.p;
+    let radi = &ctx.asm.radi;
+    let drad = &ctx.asm.dradi_dcn;
+    let xtmp = &ctx.asm.xtmp;
+    let s2pi = sqrt2pi();
+    let spi = sqrtpi();
+    let mut h = vec![0.0_f64; ndim * ndim];
+
+    // Flattened collective-variable gradients.
+    let flat = |g: &[Vec<Vec3>], i: usize| -> Vec<f64> {
+        let mut out = vec![0.0; ndim];
+        for b in 0..n {
+            out[3 * b] = g[i][b].x;
+            out[3 * b + 1] = g[i][b].y;
+            out[3 * b + 2] = g[i][b].z;
+        }
+        out
+    };
+    let dcn_flat: Vec<Vec<f64>> = (0..n).map(|i| flat(&ctx.dcn, i)).collect();
+    let du_flat: Vec<Vec<f64>> = (0..n).map(|i| flat(&ctx.dqloc, i)).collect();
+
+    // First-order collective weights (folded against d2cn/dR2, d2u/dR2 below)
+    // and the cn-cn curvature block (folded as J^T M J).
+    let mut wcn = vec![0.0_f64; n];
+    let mut wu = vec![0.0_f64; n];
+    let mut mcn = vec![0.0_f64; n * n];
+
+    for i in 0..n {
+        for j in 0..i {
+            let rvec = system.atoms[i].position - system.atoms[j].position;
+            let r = rvec.norm();
+            if r <= 1.0e-12 {
+                continue;
+            }
+            let uhat = rvec * (1.0 / r);
+
+            // --- bond capacitance c(r) -------------------------------------
+            let rv = p.rvdw(i, j);
+            let c0 = (p.cap[i] * p.cap[j]).sqrt();
+            let t = KBC * (r - rv) / rv;
+            let et = (-t * t).exp();
+            let cc = c0 * 0.5 * (1.0 + erf(-t));
+            let dc = -c0 * KBC * et / (spi * rv);
+            let ddc = c0 * 2.0 * KBC * KBC * t * et / (spi * rv * rv);
+
+            // --- gamma(cn_i, cn_j) -----------------------------------------
+            let gam = 1.0 / (radi[i] * radi[i] + radi[j] * radi[j]).sqrt();
+            let g3 = gam.powi(3);
+            let g5 = gam.powi(5);
+            let ri = radi[i] * drad[i];
+            let rj = radi[j] * drad[j];
+            let gi = -g3 * ri;
+            let gj = -g3 * rj;
+            let gii = 3.0 * g5 * ri * ri - g3 * drad[i] * drad[i];
+            let gjj = 3.0 * g5 * rj * rj - g3 * drad[j] * drad[j];
+            let gij = 3.0 * g5 * ri * rj;
+
+            // --- screened Coulomb kernel W(r, gamma) -----------------------
+            let a = r * gam;
+            let ea = (-a * a).exp();
+            let erfa = erf(a);
+            let w = erfa / r;
+            let w_r = 2.0 * gam * ea / (spi * r) - erfa / (r * r);
+            let w_g = 2.0 * ea / spi;
+            let w_rr =
+                -(2.0 * gam / spi) * ea * (2.0 * gam * gam + 2.0 / (r * r)) + 2.0 * erfa / r.powi(3);
+            let w_rg = (2.0 / spi) * ea * (-2.0 * r * gam * gam);
+            let w_gg = (2.0 / spi) * ea * (-2.0 * r * r * gam);
+
+            // --- the pair's fixed coefficients and B(cn, u) ------------------
+            let dij = -(z[i] * q[j] + z[j] * q[i]);
+            let zqi = z[i] * q[i];
+            let zqj = z[j] * q[j];
+            let zd = z[i] - z[j];
+            let hi = p.eta[i] + p.kqeta[i] * ctx.qloc[i] + s2pi / radi[i];
+            let hj = p.eta[j] + p.kqeta[j] * ctx.qloc[j] + s2pi / radi[j];
+            let bij = zqi * hi + zqj * hj - zd * (xtmp[i] - xtmp[j]);
+            let dh_i = -s2pi / (radi[i] * radi[i]) * drad[i];
+            let dh_j = -s2pi / (radi[j] * radi[j]) * drad[j];
+            let ddh_i = 2.0 * s2pi / radi[i].powi(3) * drad[i] * drad[i];
+            let ddh_j = 2.0 * s2pi / radi[j].powi(3) * drad[j] * drad[j];
+            let b_cni = zqi * dh_i - zd * p.kcnchi[i];
+            let b_cnj = zqj * dh_j + zd * p.kcnchi[j];
+            let b_ui = zqi * p.kqeta[i] - zd * p.kqchi[i];
+            let b_uj = zqj * p.kqeta[j] + zd * p.kqchi[j];
+
+            // --- partials of P = c (D W + B) --------------------------------
+            let m = dij * w + bij;
+            let p_r = dc * m + cc * dij * w_r;
+            let p_cni = cc * (dij * w_g * gi + b_cni);
+            let p_cnj = cc * (dij * w_g * gj + b_cnj);
+            let p_ui = cc * b_ui;
+            let p_uj = cc * b_uj;
+
+            let p_rr = ddc * m + 2.0 * dc * dij * w_r + cc * dij * w_rr;
+            let p_rcni = dc * (dij * w_g * gi + b_cni) + cc * dij * w_rg * gi;
+            let p_rcnj = dc * (dij * w_g * gj + b_cnj) + cc * dij * w_rg * gj;
+            let p_rui = dc * b_ui;
+            let p_ruj = dc * b_uj;
+            let p_cnii = cc * (dij * (w_gg * gi * gi + w_g * gii) + zqi * ddh_i);
+            let p_cnjj = cc * (dij * (w_gg * gj * gj + w_g * gjj) + zqj * ddh_j);
+            let p_cnij = cc * dij * (w_gg * gi * gj + w_g * gij);
+
+            wcn[i] += p_cni;
+            wcn[j] += p_cnj;
+            wu[i] += p_ui;
+            wu[j] += p_uj;
+            mcn[i * n + i] += p_cnii;
+            mcn[j * n + j] += p_cnjj;
+            mcn[i * n + j] += p_cnij;
+            mcn[j * n + i] += p_cnij;
+
+            // Pure distance block: p_rr (dr (x) dr) + p_r d2r.
+            add_pair_block(&mut h, ndim, i, j, uhat, r, p_r, p_rr);
+
+            // Distance x collective cross terms.
+            let cross = [
+                (p_rcni, &dcn_flat[i]),
+                (p_rcnj, &dcn_flat[j]),
+                (p_rui, &du_flat[i]),
+                (p_ruj, &du_flat[j]),
+            ];
+            for (coeff, dv) in cross {
+                if coeff == 0.0 {
+                    continue;
+                }
+                for k in 0..3 {
+                    let uk = comp(uhat, k);
+                    if uk == 0.0 {
+                        continue;
+                    }
+                    for (slot, sign) in [(3 * i + k, 1.0_f64), (3 * j + k, -1.0)] {
+                        let f = coeff * sign * uk;
+                        for (col, dvc) in dv.iter().enumerate() {
+                            if *dvc == 0.0 {
+                                continue;
+                            }
+                            h[slot * ndim + col] += f * *dvc;
+                            h[col * ndim + slot] += f * *dvc;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Collective curvature: H += J^T M J over the cn block (the u block and the
+    // cn-u block are identically zero because B is linear in u and W does not
+    // see u at all).
+    let mut tmp = vec![0.0_f64; n * ndim];
+    for k in 0..n {
+        for l in 0..n {
+            let mkl = mcn[k * n + l];
+            if mkl == 0.0 {
+                continue;
+            }
+            for col in 0..ndim {
+                tmp[k * ndim + col] += mkl * dcn_flat[l][col];
+            }
+        }
+    }
+    for k in 0..n {
+        for b in 0..ndim {
+            let jb = dcn_flat[k][b];
+            if jb == 0.0 {
+                continue;
+            }
+            for c in 0..ndim {
+                h[b * ndim + c] += jb * tmp[k * ndim + c];
+            }
+        }
+    }
+
+    // Collective second derivatives. Both coordination numbers are sums of the
+    // SAME counting function over pairs, so one pair walk folds both weights:
+    //   sum_i wcn_i d2cn_i = sum_{i>m} (wcn_i + wcn_m) d2g_im
+    //   sum_i wu_i  d2u_i  = sum_{i>m} (en_m - en_i)(wu_i - wu_m) d2g_im
+    let cutoff2 = CN_CUTOFF * CN_CUTOFF;
+    for i in 0..n {
+        for j in 0..i {
+            let rvec = system.atoms[i].position - system.atoms[j].position;
+            let r2 = rvec.norm2();
+            if r2 > cutoff2 || r2 < 1.0e-12 {
+                continue;
+            }
+            let r = r2.sqrt();
+            let rc = p.rcov[i] + p.rcov[j];
+            let weight = (wcn[i] + wcn[j]) + (p.en[j] - p.en[i]) * (wu[i] - wu[j]);
+            if weight == 0.0 {
+                continue;
+            }
+            let uhat = rvec * (1.0 / r);
+            add_pair_block(
+                &mut h,
+                ndim,
+                i,
+                j,
+                uhat,
+                r,
+                weight * cn_dcount(r, rc),
+                weight * cn_ddcount(r, rc),
+            );
+        }
+    }
+    h
+}
+
+/// Analytic Cartesian charge derivatives of the EEQ-BC model.
+pub struct EeqbcChargeDerivatives {
+    /// The EEQ-BC charges themselves.
+    pub q: Vec<f64>,
+    /// `dq[i * 3n + (3 b + c)] = d q_i / d R_(b,c)`.
+    pub dq: Vec<f64>,
+    /// `sum_i pot_i d^2 q_i / d R_a d R_b`, `3n x 3n` row-major — the charge
+    /// curvature already contracted with the supplied potential.
+    pub pot_hessian: Vec<f64>,
+}
+
+/// Charges, charge Jacobian and the potential-contracted charge Hessian, all
+/// analytic (no finite differences anywhere).
+///
+/// From the bordered linear system `A(R) [q; mu] = x(R)`,
+///
+/// ```text
+/// A dq     = dx - (dA) q
+/// A d2q_ab = d2x_ab - (d2A_ab) q - (dA_a)(dq_b) - (dA_b)(dq_a)
+/// ```
+///
+/// The second-derivative TENSOR is never formed. `pot . d2q` is obtained by
+/// the adjoint `A z = [pot; 0]` (one extra solve, `A` symmetric), which turns
+/// the `d2A`/`d2x` terms into the Hessian of the scalar `z^T A q - z^T x`
+/// ([`bilinear_hessian`]) and the two `dA dq` terms into contractions of the
+/// already-available `(dA_b) z` walk with the charge Jacobian.
+pub fn eeqbc_charge_derivatives(
+    system: &PeriodicSystem,
+    total_charge: f64,
+    pot: &[f64],
+) -> Result<EeqbcChargeDerivatives> {
+    let _profile = crate::profile::scope("eeqbc.charge_derivatives");
+    let n = system.atoms.len();
+    if n == 0 {
+        return Ok(EeqbcChargeDerivatives {
+            q: Vec::new(),
+            dq: Vec::new(),
+            pot_hessian: Vec::new(),
+        });
+    }
+    if pot.len() != n {
+        return Err(Gfn2Error::InvalidInput(
+            "EEQ-BC charge derivatives: pot length mismatch".to_string(),
+        ));
+    }
+    if system.lattice.is_some() {
+        return Err(Gfn2Error::InvalidInput(
+            "EEQ-BC charge model is implemented for non-periodic systems only".to_string(),
+        ));
+    }
+    let ctx = deriv_context(system, total_charge)?;
+    let n1 = ctx.asm.n1;
+    let ncol = 3 * n;
+    let lu = FaerMat::<f64>::from_fn(n1, n1, |i, j| ctx.asm.amat[i * n1 + j]).partial_piv_lu();
+
+    // Charges and the adjoint of the supplied potential.
+    let qfull = {
+        let rhs = FaerMat::<f64>::from_fn(n1, 1, |i, _| ctx.asm.xvec[i]);
+        let sol = lu.solve(&rhs);
+        (0..n1).map(|i| sol[(i, 0)]).collect::<Vec<f64>>()
+    };
+    let zfull = {
+        let rhs = FaerMat::<f64>::from_fn(n1, 1, |i, _| if i < n { pot[i] } else { 0.0 });
+        let sol = lu.solve(&rhs);
+        (0..n1).map(|i| sol[(i, 0)]).collect::<Vec<f64>>()
+    };
+    if !qfull.iter().chain(zfull.iter()).all(|v| v.is_finite()) {
+        return Err(Gfn2Error::InvalidInput(
+            "EEQ-BC charge derivatives: bordered KKT solve produced a non-finite value".to_string(),
+        ));
+    }
+
+    // First order.
+    let dx = assemble_dxvec(system, &ctx);
+    let daq = assemble_da_times(system, &ctx, &qfull);
+    let rhs = FaerMat::<f64>::from_fn(n1, ncol, |k, col| dx[k * ncol + col] - daq[k * ncol + col]);
+    let dqsol = lu.solve(&rhs);
+
+    // Second order, contracted with `pot`.
+    let daz = assemble_da_times(system, &ctx, &zfull);
+    let mut hess = bilinear_hessian(system, &ctx, &zfull, &qfull);
+    // `hess` is d2(z^T A q - z^T x); the adjoint needs its NEGATIVE, minus the
+    // two `dA dq` cross terms.
+    for v in hess.iter_mut() {
+        *v = -*v;
+    }
+    for b in 0..ncol {
+        for c in 0..ncol {
+            let mut cross = 0.0;
+            for k in 0..n1 {
+                cross += daz[k * ncol + b] * dqsol[(k, c)];
+            }
+            hess[b * ncol + c] -= cross;
+            hess[c * ncol + b] -= cross;
+        }
+    }
+
+    let mut dq = vec![0.0; n * ncol];
+    for i in 0..n {
+        for col in 0..ncol {
+            dq[i * ncol + col] = dqsol[(i, col)];
+        }
+    }
+    Ok(EeqbcChargeDerivatives {
+        q: qfull[..n].to_vec(),
+        dq,
+        pot_hessian: hess,
+    })
+}
+
 /// Charge-derivative contribution to a gradient: returns
 /// `g[a] = sum_i pot_i * dq_i/dR_a` (a `Vec3` per atom). `pot_i = dE/dq_i` is the
 /// charge potential of a charge-dependent energy (e.g. D4). The charge Jacobian
@@ -460,134 +1041,17 @@ pub fn eeqbc_charge_gradient(
             "EEQ-BC charge model is implemented for non-periodic systems only".to_string(),
         ));
     }
-    let p = AtomParams::build(system)?;
-    let (cn, dcn) = coordination(system, &p, false, true);
-    let (cn_en, dqloc) = coordination(system, &p, true, true);
-    let qloc: Vec<f64> = cn_en.iter().map(|c| c + total_charge / n as f64).collect();
-    let asm = assemble(system, &p, &cn, &qloc, total_charge);
-    let n1 = asm.n1;
-
-    let lu = FaerMat::<f64>::from_fn(n1, n1, |i, j| asm.amat[i * n1 + j]).partial_piv_lu();
-    let q = {
-        let rhs = FaerMat::<f64>::from_fn(n1, 1, |i, _| asm.xvec[i]);
-        let sol = lu.solve(&rhs);
-        (0..n).map(|i| sol[(i, 0)]).collect::<Vec<f64>>()
-    };
-
-    // RHS columns: (dx/dR - (dA/dR) q) for each (atom b, dir c), border row = 0.
+    let ctx = deriv_context(system, total_charge)?;
+    let n1 = ctx.asm.n1;
     let ncol = 3 * n;
-    let mut dx = vec![0.0; n1 * ncol];
-    let mut daq = vec![0.0; n1 * ncol];
-    let put = |arr: &mut [f64], k: usize, b: usize, c: usize, val: f64| {
-        arr[k * ncol + 3 * b + c] += val;
+    let lu = FaerMat::<f64>::from_fn(n1, n1, |i, j| ctx.asm.amat[i * n1 + j]).partial_piv_lu();
+    let qfull = {
+        let rhs = FaerMat::<f64>::from_fn(n1, 1, |i, _| ctx.asm.xvec[i]);
+        let sol = lu.solve(&rhs);
+        (0..n1).map(|i| sol[(i, 0)]).collect::<Vec<f64>>()
     };
-    let radi = &asm.radi;
-    let dradi = &asm.dradi_dcn;
-    let xtmp = &asm.xtmp;
-    let cmat = &asm.cmat;
-
-    // dx: cmat * d(xtmp) (CN/qloc dependence) + d(cmat) * xtmp (geometry).
-    for k in 0..n {
-        for j in 0..n {
-            let ckj = cmat[k * n1 + j];
-            if ckj == 0.0 {
-                continue;
-            }
-            for b in 0..n {
-                put(
-                    &mut dx,
-                    k,
-                    b,
-                    0,
-                    ckj * (p.kcnchi[j] * dcn[j][b].x + p.kqchi[j] * dqloc[j][b].x),
-                );
-                put(
-                    &mut dx,
-                    k,
-                    b,
-                    1,
-                    ckj * (p.kcnchi[j] * dcn[j][b].y + p.kqchi[j] * dqloc[j][b].y),
-                );
-                put(
-                    &mut dx,
-                    k,
-                    b,
-                    2,
-                    ckj * (p.kcnchi[j] * dcn[j][b].z + p.kqchi[j] * dqloc[j][b].z),
-                );
-            }
-        }
-    }
-    for i in 0..n {
-        for j in 0..i {
-            let dg = dcpair_dri(system, &p, i, j);
-            for c in 0..3 {
-                let dgc = comp(dg, c);
-                let xi = (-xtmp[j] + xtmp[i]) * dgc;
-                put(&mut dx, i, i, c, xi);
-                put(&mut dx, i, j, c, -xi);
-                let xj = (-xtmp[i] + xtmp[j]) * dgc;
-                put(&mut dx, j, i, c, xj);
-                put(&mut dx, j, j, c, -xj);
-            }
-        }
-    }
-
-    // (dA/dR) q.
-    for i in 0..n {
-        for j in 0..i {
-            let rvec = system.atoms[i].position - system.atoms[j].position;
-            let r = rvec.norm();
-            let gam = 1.0 / (radi[i] * radi[i] + radi[j] * radi[j]).sqrt();
-            let arg = (gam * r).powi(2);
-            let w = erf(r * gam) / r;
-            let dwr = 2.0 * gam * (-arg).exp() / (sqrtpi() * r * r) - erf(r * gam) / (r * r * r);
-            let dwg = 2.0 * (-arg).exp() / sqrtpi();
-            let cij = cmat[i * n1 + j];
-            let dgcp = dcpair_dri(system, &p, i, j);
-            for c in 0..3 {
-                let dgc = comp(dgcp, c);
-                let da_geo = dwr * comp(rvec, c) * cij + w * (-dgc);
-                put(&mut daq, i, i, c, da_geo * q[j]);
-                put(&mut daq, i, j, c, -da_geo * q[j]);
-                put(&mut daq, j, i, c, da_geo * q[i]);
-                put(&mut daq, j, j, c, -da_geo * q[i]);
-            }
-            let dgam_i = -gam.powi(3) * radi[i] * dradi[i];
-            let dgam_j = -gam.powi(3) * radi[j] * dradi[j];
-            let coef = dwg * cij;
-            for b in 0..n {
-                for c in 0..3 {
-                    let dgam_b = dgam_i * comp(dcn[i][b], c) + dgam_j * comp(dcn[j][b], c);
-                    let da = coef * dgam_b;
-                    put(&mut daq, i, b, c, da * q[j]);
-                    put(&mut daq, j, b, c, da * q[i]);
-                }
-            }
-        }
-        let h = p.eta[i] + p.kqeta[i] * qloc[i] + sqrt2pi() / radi[i];
-        let cii = cmat[i * n1 + i];
-        for b in 0..n {
-            for c in 0..3 {
-                let dh = p.kqeta[i] * comp(dqloc[i][b], c)
-                    - (sqrt2pi() / (radi[i] * radi[i])) * dradi[i] * comp(dcn[i][b], c);
-                put(&mut daq, i, b, c, dh * cii * q[i]);
-            }
-        }
-        for m in 0..n {
-            if m == i {
-                continue;
-            }
-            let dg = dcpair_dri(system, &p, i, m);
-            for c in 0..3 {
-                let dcp = comp(dg, c);
-                put(&mut daq, i, i, c, h * dcp * q[i]);
-                put(&mut daq, i, m, c, h * (-dcp) * q[i]);
-            }
-        }
-    }
-
-    // Solve A dq = (dx - daq) for all columns, then contract with pot.
+    let dx = assemble_dxvec(system, &ctx);
+    let daq = assemble_da_times(system, &ctx, &qfull);
     let rhs = FaerMat::<f64>::from_fn(n1, ncol, |k, col| dx[k * ncol + col] - daq[k * ncol + col]);
     let dqsol = lu.solve(&rhs);
     let mut grad = vec![Vec3::zero(); n];
@@ -686,6 +1150,135 @@ mod tests {
             0 => v.x += h,
             1 => v.y += h,
             _ => v.z += h,
+        }
+    }
+
+    fn water_dimer() -> PeriodicSystem {
+        let mut atoms = water().atoms;
+        for a in water().atoms {
+            atoms.push(Atom {
+                z: a.z,
+                position: a.position + Vec3::new(5.4, 0.7, -0.3),
+            });
+        }
+        PeriodicSystem {
+            atoms,
+            lattice: None,
+        }
+    }
+
+    /// `sum_i pot_i d2 q_i / dR_a dR_b` against the central difference of the
+    /// ANALYTIC first derivative, at two steps plus the Richardson
+    /// extrapolation `(4 D_h - D_2h)/3` (which cancels the reference's own
+    /// `h^2` truncation, so the gate tests the closed form rather than the
+    /// difference floor).
+    fn assert_charge_hessian_matches_fd(label: &str, sys: &PeriodicSystem, pot: &[f64]) {
+        let n = sys.atoms.len();
+        let ndim = 3 * n;
+        let an = eeqbc_charge_derivatives(sys, 0.0, pot).unwrap();
+        // The contraction is a second derivative of a scalar: it must be
+        // symmetric to round-off, independently of any reference.
+        let mut asym = 0.0_f64;
+        for a in 0..ndim {
+            for b in 0..ndim {
+                asym = asym.max((an.pot_hessian[a * ndim + b] - an.pot_hessian[b * ndim + a]).abs());
+            }
+        }
+        let fd_at = |h: f64| -> Vec<f64> {
+            let mut out = vec![0.0; ndim * ndim];
+            for col in 0..ndim {
+                let (b, c) = (col / 3, col % 3);
+                let mut sp = sys.clone();
+                let mut sm = sys.clone();
+                shift(&mut sp.atoms[b].position, c, h);
+                shift(&mut sm.atoms[b].position, c, -h);
+                let gp = eeqbc_charge_gradient(&sp, 0.0, pot).unwrap();
+                let gm = eeqbc_charge_gradient(&sm, 0.0, pot).unwrap();
+                for row_atom in 0..n {
+                    for k in 0..3 {
+                        out[(3 * row_atom + k) * ndim + col] =
+                            (comp(gp[row_atom], k) - comp(gm[row_atom], k)) / (2.0 * h);
+                    }
+                }
+            }
+            out
+        };
+        let step = 1.0e-4;
+        let fd_h = fd_at(step);
+        let fd_2h = fd_at(2.0 * step);
+        let (mut diff_h, mut diff_rich, mut scale) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let mut worst = (0usize, 0usize);
+        for a in 0..ndim {
+            for b in 0..ndim {
+                let v = an.pot_hessian[a * ndim + b];
+                let rich = (4.0 * fd_h[a * ndim + b] - fd_2h[a * ndim + b]) / 3.0;
+                diff_h = diff_h.max((v - fd_h[a * ndim + b]).abs());
+                let d = (v - rich).abs();
+                if d > diff_rich {
+                    diff_rich = d;
+                    worst = (a, b);
+                }
+                scale = scale.max(rich.abs());
+            }
+        }
+        println!(
+            "{label}: EEQ-BC d2q/dR2 . pot vs FD of the analytic dq/dR — h {diff_h:.3e}, \
+             Richardson {diff_rich:.3e} at {worst:?}; |d2q.pot| max {scale:.3e}; asymmetry \
+             {asym:.3e}"
+        );
+        assert!(
+            scale > 1.0e-4,
+            "{label}: the charge curvature is only {scale:.3e} — too small to test"
+        );
+        assert!(asym < 1.0e-12, "{label}: asymmetric contraction {asym:.3e}");
+        assert!(
+            diff_rich < 1.0e-8,
+            "{label}: analytic EEQ-BC charge Hessian disagrees with the \
+             Richardson-extrapolated finite difference by {diff_rich:.3e} at {worst:?}"
+        );
+    }
+
+    #[test]
+    fn analytic_charge_hessian_matches_finite_difference() {
+        assert_charge_hessian_matches_fd("water", &water(), &[0.7, -0.4, 0.25]);
+    }
+
+    #[test]
+    fn analytic_charge_hessian_matches_finite_difference_dimer() {
+        assert_charge_hessian_matches_fd(
+            "water dimer",
+            &water_dimer(),
+            &[0.7, -0.4, 0.25, -0.31, 0.52, 0.13],
+        );
+    }
+
+    /// The charge Jacobian returned alongside the curvature must be the same
+    /// object [`eeqbc_charge_gradient`] contracts, or the Hessian chain in
+    /// `hessian::compute_hessian` would mix two different `dq/dR`.
+    #[test]
+    fn charge_jacobian_matches_the_contracted_gradient() {
+        let sys = water_dimer();
+        let pot = [0.7, -0.4, 0.25, -0.31, 0.52, 0.13];
+        let n = sys.atoms.len();
+        let ndim = 3 * n;
+        let der = eeqbc_charge_derivatives(&sys, 0.0, &pot).unwrap();
+        let grad = eeqbc_charge_gradient(&sys, 0.0, &pot).unwrap();
+        let q = eeqbc_charges(&sys, 0.0).unwrap().q;
+        for (a, (qa, qb)) in q.iter().zip(der.q.iter()).enumerate() {
+            assert!((qa - qb).abs() < 1.0e-12, "charge {a} mismatch");
+        }
+        for b in 0..n {
+            for c in 0..3 {
+                let mut acc = 0.0;
+                for i in 0..n {
+                    acc += pot[i] * der.dq[i * ndim + 3 * b + c];
+                }
+                assert!(
+                    (acc - comp(grad[b], c)).abs() < 1.0e-12,
+                    "dq contraction [{b},{c}]: {acc} vs {}",
+                    comp(grad[b], c)
+                );
+            }
         }
     }
 

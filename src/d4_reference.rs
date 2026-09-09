@@ -3,8 +3,31 @@
 //!
 //! Data and formulas are translated from the dftd4 project sources under LGPL-3.0-or-later.
 //! They are used here inside the GPL-3.0-or-later crate for pure-Rust GFN2-D4 evaluation.
+//!
+//! Upstream notice (verbatim, <https://github.com/dftd4/dftd4>
+//! `src/dftd4/reference.f90`; see `NOTICE` § 3 and
+//! `LICENSES/LGPL-3.0-or-later.txt`):
+//!
+//! ```text
+//! ! This file is part of dftd4.
+//! ! SPDX-Identifier: LGPL-3.0-or-later
+//! !
+//! ! dftd4 is free software: you can redistribute it and/or modify it under
+//! ! the terms of the GNU Lesser General Public License as published by
+//! ! the Free Software Foundation, either version 3 of the License, or
+//! ! (at your option) any later version.
+//! !
+//! ! dftd4 is distributed in the hope that it will be useful,
+//! ! but WITHOUT ANY WARRANTY; without even the implied warranty of
+//! ! MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//! ! GNU Lesser General Public License for more details.
+//! !
+//! ! You should have received a copy of the GNU Lesser General Public License
+//! ! along with dftd4.  If not, see <https://www.gnu.org/licenses/>.
+//! ```
 
 use crate::error::{Gfn2Error, Result};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -32204,6 +32227,9 @@ struct ReferenceWeight {
     d2w_dq2: f64,
     dw_dcn: f64,
     d2w_dcn2: f64,
+    /// Mixed second derivative `d^2 w / dq dCN`. The reference weight factorizes
+    /// as `w = gwk(CN) * zeta(q)`, so this is simply `gwk'(CN) * zeta'(q)`.
+    d2w_dq_dcn: f64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -32309,6 +32335,62 @@ pub fn d4_c6_from_atom_weights_with_table(
     (c6, dc6_dqi, dc6_dqj, dc6_dcni, dc6_dcnj)
 }
 
+/// Pair C6 with the full first-order charge/CN derivatives *and* the four MIXED
+/// second derivatives `d^2 C6 / dq_a dCN_b`.
+///
+/// These are the reference-interpolation factors the mixed second derivative
+/// `d^2 E_D4 / dq dR` needs: since every reference weight factorizes as
+/// `w = gwk(CN) * zeta(q)` and `C6 = sum_{ir,jr} w_i[ir] w_j[jr] C6ref`, the
+/// mixed derivatives are the same double sum with one factor replaced by its
+/// `d/dq`, `d/dCN` or (on the same atom) `d^2/dq dCN` partner.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct D4C6MixedDerivatives {
+    pub c6: f64,
+    pub dc6_dqi: f64,
+    pub dc6_dqj: f64,
+    pub dc6_dcni: f64,
+    pub dc6_dcnj: f64,
+    pub d2c6_dqi_dcni: f64,
+    pub d2c6_dqi_dcnj: f64,
+    pub d2c6_dqj_dcni: f64,
+    pub d2c6_dqj_dcnj: f64,
+}
+
+/// Mixed charge/CN C6 derivatives from precomputed per-atom weights and a
+/// prefetched pair table (lock-free, same contract as
+/// [`d4_c6_from_atom_weights_with_table`]).
+pub fn d4_c6_mixed_from_atom_weights_with_table(
+    zi: u8,
+    zj: u8,
+    wi: &D4AtomWeights,
+    wj: &D4AtomWeights,
+    table: &D4C6PairTable,
+) -> D4C6MixedDerivatives {
+    let zi_us = zi as usize;
+    let zj_us = zj as usize;
+    let wi = &wi.weights;
+    let wj = &wj.weights;
+    let t = &table.0;
+    let mut out = D4C6MixedDerivatives::default();
+    for ir in 1..=REFN[zi_us] {
+        let a = wi[ir];
+        for jr in 1..=REFN[zj_us] {
+            let b = wj[jr];
+            let c6_ref = t[ir][jr];
+            out.c6 += a.w * b.w * c6_ref;
+            out.dc6_dqi += a.dw_dq * b.w * c6_ref;
+            out.dc6_dqj += a.w * b.dw_dq * c6_ref;
+            out.dc6_dcni += a.dw_dcn * b.w * c6_ref;
+            out.dc6_dcnj += a.w * b.dw_dcn * c6_ref;
+            out.d2c6_dqi_dcni += a.d2w_dq_dcn * b.w * c6_ref;
+            out.d2c6_dqi_dcnj += a.dw_dq * b.dw_dcn * c6_ref;
+            out.d2c6_dqj_dcni += a.dw_dcn * b.dw_dq * c6_ref;
+            out.d2c6_dqj_dcnj += a.w * b.d2w_dq_dcn * c6_ref;
+        }
+    }
+    out
+}
+
 pub fn d4_c6_from_atom_weights(
     zi: u8,
     zj: u8,
@@ -32356,6 +32438,124 @@ pub fn d4_c6_with_cn_derivatives2(
             out.d2c6_dcni2 += wi[ir].d2w_dcn2 * wj[jr].w * c6_ref;
             out.d2c6_dcni_dcnj += wi[ir].dw_dcn * wj[jr].dw_dcn * c6_ref;
             out.d2c6_dcnj2 += wi[ir].w * wj[jr].d2w_dcn2 * c6_ref;
+        }
+    }
+    Ok(out)
+}
+
+/// **EXPERIMENTAL** pair C6 with CN derivatives up to THIRD order at frozen
+/// charges. Superset of [`D4C6CnDerivatives`]; the first six fields reproduce
+/// [`d4_c6_with_cn_derivatives2`] to round-off.
+///
+/// Every reference weight factorizes as `w = gwk(CN) * zeta(q)` and
+/// `C6 = sum_{ir,jr} w_i[ir] w_j[jr] C6ref`, so a CN derivative on atom `i`
+/// only ever replaces `gwk_i` by one of its own derivatives. Consumed by the
+/// experimental classical third-derivative assembly
+/// (`third_derivatives::classical`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct D4C6CnThirdDerivatives {
+    pub c6: f64,
+    pub dc6_dcni: f64,
+    pub dc6_dcnj: f64,
+    pub d2c6_dcni2: f64,
+    pub d2c6_dcni_dcnj: f64,
+    pub d2c6_dcnj2: f64,
+    pub d3c6_dcni3: f64,
+    pub d3c6_dcni2_dcnj: f64,
+    pub d3c6_dcni_dcnj2: f64,
+    pub d3c6_dcnj3: f64,
+}
+
+/// **EXPERIMENTAL** [`D4C6CnThirdDerivatives`] for one element pair.
+pub fn d4_c6_with_cn_derivatives3(
+    zi: u8,
+    zj: u8,
+    qi: f64,
+    qj: f64,
+    cni: f64,
+    cnj: f64,
+) -> Result<D4C6CnThirdDerivatives> {
+    let zi_us = zi as usize;
+    let zj_us = zj as usize;
+    let wi = reference_cn_weights3(zi_us, qi, cni)?;
+    let wj = reference_cn_weights3(zj_us, qj, cnj)?;
+    let mut out = D4C6CnThirdDerivatives::default();
+    for ir in 1..=REFN[zi_us] {
+        let a = wi[ir];
+        for jr in 1..=REFN[zj_us] {
+            let b = wj[jr];
+            let c6_ref = reference_c6(zi_us, ir, zj_us, jr);
+            out.c6 += a[0] * b[0] * c6_ref;
+            out.dc6_dcni += a[1] * b[0] * c6_ref;
+            out.dc6_dcnj += a[0] * b[1] * c6_ref;
+            out.d2c6_dcni2 += a[2] * b[0] * c6_ref;
+            out.d2c6_dcni_dcnj += a[1] * b[1] * c6_ref;
+            out.d2c6_dcnj2 += a[0] * b[2] * c6_ref;
+            out.d3c6_dcni3 += a[3] * b[0] * c6_ref;
+            out.d3c6_dcni2_dcnj += a[2] * b[1] * c6_ref;
+            out.d3c6_dcni_dcnj2 += a[1] * b[2] * c6_ref;
+            out.d3c6_dcnj3 += a[0] * b[3] * c6_ref;
+        }
+    }
+    Ok(out)
+}
+
+/// Per-reference weight `w = gwk(CN) * zeta(q)` and its first three CN
+/// derivatives, as `[w, dw, d2w, d3w]`.
+///
+/// The Gaussian sum and the `expw / norm` quotient are carried by [`Local3`]
+/// instead of hand-written formulas; orders 0-2 therefore agree with
+/// [`reference_weights`] to round-off, and the same `norm_inv == 0` /
+/// non-finite fallbacks are applied so a saturated reference set behaves
+/// identically at every order.
+fn reference_cn_weights3(z: usize, q: f64, cn: f64) -> Result<[[f64; 4]; RMAX + 1]> {
+    use crate::third_derivatives::jet3::Local3;
+    validate_element(z)?;
+    let nref = REFN[z];
+    let ngw = reference_gaussian_counts(z);
+    let cn_var = Local3::<1>::var(0, cn);
+    let mut norm = Local3::<1>::constant(0.0);
+    let mut expw = [Local3::<1>::constant(0.0); RMAX + 1];
+    for ir in 1..=nref {
+        for igw in 1..=ngw[ir] {
+            let wf = (igw as f64) * WF;
+            let delta = cn_var.add_const(-REFCOVCN[z][ir]);
+            let gw = delta.mul(&delta).scale(-wf).exp();
+            expw[ir] = expw[ir].add(&gw);
+            norm = norm.add(&gw);
+        }
+    }
+    let eps_norm = f64::MIN_POSITIVE.sqrt();
+    let degenerate = norm.value.abs() <= eps_norm;
+    let mut maxcn = REFCOVCN[z][1];
+    for ir in 2..=nref {
+        maxcn = maxcn.max(REFCOVCN[z][ir]);
+    }
+    let mut out = [[0.0_f64; 4]; RMAX + 1];
+    for ir in 1..=nref {
+        let mut gwk = if degenerate {
+            [0.0_f64; 4]
+        } else {
+            let q = expw[ir].div(&norm);
+            [q.value, q.grad[0], q.hess[0][0], q.third[0][0][0]]
+        };
+        if degenerate || !gwk[0].is_finite() {
+            gwk[0] = if (maxcn - REFCOVCN[z][ir]).abs() < 1.0e-12 {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        for order in 1..4 {
+            if degenerate || !gwk[order].is_finite() {
+                gwk[order] = 0.0;
+            }
+        }
+        let qref = REFQ[z][ir] + ZEFF[z];
+        let qmod = q + ZEFF[z];
+        let zeta_val = zeta(GA, HARDNESS[z] * GC, qref, qmod);
+        for order in 0..4 {
+            out[ir][order] = gwk[order] * zeta_val;
         }
     }
     Ok(out)
@@ -32410,6 +32610,7 @@ fn reference_weights(z: usize, q: f64, cn: f64) -> Result<[ReferenceWeight; RMAX
         d2w_dq2: 0.0,
         dw_dcn: 0.0,
         d2w_dcn2: 0.0,
+        d2w_dq_dcn: 0.0,
     }; RMAX + 1];
     let nref = REFN[z];
     let ngw = reference_gaussian_counts(z);
@@ -32478,6 +32679,7 @@ fn reference_weights(z: usize, q: f64, cn: f64) -> Result<[ReferenceWeight; RMAX
             d2w_dq2: gwk * d2zeta_val,
             dw_dcn: dgwk * zeta_val,
             d2w_dcn2: d2gwk * zeta_val,
+            d2w_dq_dcn: dgwk * dzeta_val,
         };
     }
     Ok(out)
@@ -32515,12 +32717,40 @@ fn reference_c6(zi: usize, ir: usize, zj: usize, jr: usize) -> f64 {
     reference_c6_pair_table(zi, zj)[ir][jr]
 }
 
+thread_local! {
+    /// Per-thread memo in FRONT of [`C6_PAIR_CACHE`]. The tables are element-pair
+    /// constants, so the global cache is the right place to build them once for
+    /// the process - but reaching it takes a `Mutex`, and callers prefetch a
+    /// pair table on every D4 evaluation (so, per SCC iteration, per rayon
+    /// worker). Fronting it per thread means a worker touches that lock at most
+    /// once per element pair for the lifetime of the thread and never again,
+    /// which is what keeps concurrent trainer workers off each other.
+    static C6_PAIR_LOCAL: RefCell<HashMap<u16, Arc<[[f64; RMAX + 1]; RMAX + 1]>>> =
+        RefCell::new(HashMap::new());
+}
+
 fn reference_c6_pair_table(zi: usize, zj: usize) -> Arc<[[f64; RMAX + 1]; RMAX + 1]> {
     // Provenance: these pair tables are the DFT-D4 reference C6 values used by
     // d4_c6_with_derivatives(). They are independent of molecular geometry,
     // charge and CN. Cache them lazily per element pair instead of precomputing
     // the full 118x118 element table.
     let key = ((zi as u16) << 8) | (zj as u16);
+    if let Some(found) = C6_PAIR_LOCAL.with(|c| c.borrow().get(&key).cloned()) {
+        return found;
+    }
+    let table = global_reference_c6_pair_table(key, zi, zj);
+    C6_PAIR_LOCAL.with(|c| {
+        c.borrow_mut().insert(key, table.clone());
+    });
+    table
+}
+
+/// The process-wide table for one element pair, built at most once.
+fn global_reference_c6_pair_table(
+    key: u16,
+    zi: usize,
+    zj: usize,
+) -> Arc<[[f64; RMAX + 1]; RMAX + 1]> {
     let cache = C6_PAIR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(found) = cache
         .lock()
@@ -32538,11 +32768,9 @@ fn reference_c6_pair_table(zi: usize, zj: usize) -> Arc<[[f64; RMAX + 1]; RMAX +
     }
     let table = Arc::new(table);
     let mut guard = cache.lock().expect("D4 C6 pair cache lock poisoned");
-    if let Some(found) = guard.get(&key).cloned() {
-        return found;
-    }
-    guard.insert(key, table.clone());
-    table
+    // A racing thread may have inserted first; keep whichever landed so every
+    // caller shares ONE table per pair.
+    guard.entry(key).or_insert(table).clone()
 }
 
 fn reference_c6_uncached(zi: usize, ir: usize, zj: usize, jr: usize) -> f64 {
@@ -32610,6 +32838,143 @@ fn d2zeta(a: f64, c: f64, qref: f64, qmod: f64) -> f64 {
     }
 }
 
+/// Third charge derivative of the D4 charge-scaling function.
+///
+/// With `b(q) = d ln zeta / dq` (the log-derivative the first two orders are
+/// built from), `zeta''' = zeta * (b^3 + 3 b b' + b'')`; `b` and `b'` match
+/// [`dzeta`]/[`d2zeta`] exactly, and `b''` follows from the same
+/// `u = 1/qmod` power chain.
+#[inline]
+fn d3zeta(a: f64, c: f64, qref: f64, qmod: f64) -> f64 {
+    if qmod < 0.0 {
+        0.0
+    } else {
+        let inner = (c * (1.0 - qref / qmod)).exp();
+        let z = zeta(a, c, qref, qmod);
+        let u = 1.0 / qmod;
+        let u2 = u * u;
+        let b = -a * c * qref * inner * u2;
+        let h = c * qref * u2 * u2 - 2.0 * u2 * u;
+        let bp = -a * c * qref * inner * h;
+        let gp = c * qref * u2;
+        let hp = -4.0 * c * qref * u2 * u2 * u + 6.0 * u2 * u2;
+        let bpp = -a * c * qref * inner * (gp * h + hp);
+        z * (b * b * b + 3.0 * b * bp + bpp)
+    }
+}
+
+/// One reference's weight `w = gwk(CN) * zeta(q)` with every partial
+/// derivative the third-order charge-response assembly needs. Because the
+/// weight FACTORIZES, each mixed partial is a plain product
+/// `gwk^(m)(CN) * zeta^(n)(q)`; the CN-only third derivative is deliberately
+/// absent (the frozen-charge CN^3 chain lives in
+/// `third_derivatives::classical`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct D4ReferenceWeight3 {
+    pub w: f64,
+    pub dq: f64,
+    pub dq2: f64,
+    pub dq3: f64,
+    pub dcn: f64,
+    pub dcn2: f64,
+    pub dq_dcn: f64,
+    pub dq2_dcn: f64,
+    pub dq_dcn2: f64,
+}
+
+/// Per-reference weights of one center up to the mixed third orders, plus the
+/// number of references. `d4_c6_with_charge_derivatives2` is the two-center
+/// contraction of the same quantities through second order; the
+/// third-derivative response assembly contracts these directly against
+/// [`d4_reference_c6`] so any mixed pair partial is available without a
+/// combinatorial zoo of named fields.
+pub fn d4_reference_weights3(z: u8, q: f64, cn: f64) -> Result<Vec<D4ReferenceWeight3>> {
+    let z_us = z as usize;
+    validate_element(z_us)?;
+    let base = reference_weights(z_us, q, cn)?;
+    let nref = REFN[z_us];
+    let ngw = reference_gaussian_counts(z_us);
+    // Rebuild the gwk CN-chain (values and first/second CN derivatives) the
+    // same way `reference_weights` does, so every quotient guard matches.
+    let mut norm = 0.0;
+    let mut dnorm = 0.0;
+    let mut d2norm = 0.0;
+    for ir in 1..=nref {
+        for igw in 1..=ngw[ir] {
+            let wf = (igw as f64) * WF;
+            let (gw, dgw, d2gw) = weight_cn_derivatives(wf, cn, REFCOVCN[z_us][ir]);
+            norm += gw;
+            dnorm += dgw;
+            d2norm += d2gw;
+        }
+    }
+    let eps_norm = f64::MIN_POSITIVE.sqrt();
+    let norm_inv = if norm.abs() > eps_norm {
+        1.0 / norm
+    } else {
+        0.0
+    };
+    let zi_eff = ZEFF[z_us];
+    let gi = HARDNESS[z_us] * GC;
+    let mut out = vec![D4ReferenceWeight3::default(); nref + 1];
+    for ir in 1..=nref {
+        let mut expw = 0.0;
+        let mut expd = 0.0;
+        let mut expd2 = 0.0;
+        for igw in 1..=ngw[ir] {
+            let wf = (igw as f64) * WF;
+            let (gw, dgw, d2gw) = weight_cn_derivatives(wf, cn, REFCOVCN[z_us][ir]);
+            expw += gw;
+            expd += dgw;
+            expd2 += d2gw;
+        }
+        let gwk_raw = expw * norm_inv;
+        let dgwk = norm_inv * (expd - expw * dnorm * norm_inv);
+        let d2gwk = expd2 * norm_inv
+            - expw * d2norm * norm_inv * norm_inv
+            - 2.0 * expd * dnorm * norm_inv * norm_inv
+            + 2.0 * expw * dnorm * dnorm * norm_inv * norm_inv * norm_inv;
+        // The degenerate-norm fallbacks of `reference_weights` reduce every
+        // CN derivative to zero and pin gwk; recover the SAME gwk value from
+        // the base weights (w = gwk * zeta) rather than re-deriving the
+        // fallback logic here.
+        let qref = REFQ[z_us][ir] + zi_eff;
+        let qmod = q + zi_eff;
+        let z0 = zeta(GA, gi, qref, qmod);
+        let z1 = dzeta(GA, gi, qref, qmod);
+        let z2 = d2zeta(GA, gi, qref, qmod);
+        let z3 = d3zeta(GA, gi, qref, qmod);
+        let (gwk, dgwk, d2gwk) = if norm_inv == 0.0 || !gwk_raw.is_finite() {
+            let g = if z0.abs() > 0.0 { base[ir].w / z0 } else { 0.0 };
+            (g, 0.0, 0.0)
+        } else {
+            (gwk_raw, dgwk, d2gwk)
+        };
+        out[ir] = D4ReferenceWeight3 {
+            w: gwk * z0,
+            dq: gwk * z1,
+            dq2: gwk * z2,
+            dq3: gwk * z3,
+            dcn: dgwk * z0,
+            dcn2: d2gwk * z0,
+            dq_dcn: dgwk * z1,
+            dq2_dcn: dgwk * z2,
+            dq_dcn2: d2gwk * z1,
+        };
+    }
+    Ok(out)
+}
+
+/// The reference-pair C6 table entry the weight contractions multiply.
+pub fn d4_reference_c6(zi: u8, ir: usize, zj: u8, jr: usize) -> f64 {
+    reference_c6(zi as usize, ir, zj as usize, jr)
+}
+
+/// Number of D4 references for an element.
+pub fn d4_reference_count(z: u8) -> usize {
+    REFN[z as usize]
+}
+
 #[inline]
 fn trapzd(pol: &[f64; FREQ]) -> f64 {
     let mut sum = 0.0;
@@ -32617,4 +32982,59 @@ fn trapzd(pol: &[f64; FREQ]) -> f64 {
         sum += pol[i] * TRAPZD_WEIGHTS[i];
     }
     sum
+}
+
+
+#[cfg(test)]
+mod charge_derivative_tests {
+    use super::*;
+
+    /// d3zeta must be the derivative of d2zeta (central FD, smooth branch).
+    #[test]
+    fn d3zeta_matches_fd_of_d2zeta() {
+        let (a, c) = (GA, HARDNESS[6] * GC);
+        let qref = REFQ[6][1] + ZEFF[6];
+        let mut worst = 0.0_f64;
+        for &qmod in &[0.9_f64, 1.7, 3.2, 4.4, 6.1] {
+            let h = 1.0e-5;
+            let fd = (d2zeta(a, c, qref, qmod + h) - d2zeta(a, c, qref, qmod - h)) / (2.0 * h);
+            let an = d3zeta(a, c, qref, qmod);
+            worst = worst.max((fd - an).abs() / fd.abs().max(1.0));
+        }
+        assert!(worst < 1.0e-8, "d3zeta vs FD: {worst:.3e}");
+    }
+
+    /// The third-order weight table must reproduce the production
+    /// second-order weights exactly (same construction, same guards), and its
+    /// dq3 must be the FD of dq2.
+    #[test]
+    fn reference_weights3_consistency() {
+        for &(z, q, cn) in &[(6_u8, 0.12, 2.9), (8, -0.31, 1.2), (1, 0.05, 0.9), (16, -0.1, 2.1)]
+        {
+            let base = reference_weights(z as usize, q, cn).unwrap();
+            let w3 = d4_reference_weights3(z, q, cn).unwrap();
+            let h = 1.0e-5;
+            let w3p = d4_reference_weights3(z, q + h, cn).unwrap();
+            let w3m = d4_reference_weights3(z, q - h, cn).unwrap();
+            for ir in 1..=d4_reference_count(z) {
+                assert_eq!(w3[ir].w.to_bits(), base[ir].w.to_bits());
+                assert_eq!(w3[ir].dq.to_bits(), base[ir].dw_dq.to_bits());
+                assert_eq!(w3[ir].dq2.to_bits(), base[ir].d2w_dq2.to_bits());
+                assert_eq!(w3[ir].dcn.to_bits(), base[ir].dw_dcn.to_bits());
+                assert_eq!(w3[ir].dcn2.to_bits(), base[ir].d2w_dcn2.to_bits());
+                assert_eq!(w3[ir].dq_dcn.to_bits(), base[ir].d2w_dq_dcn.to_bits());
+                let fd = (w3p[ir].dq2 - w3m[ir].dq2) / (2.0 * h);
+                assert!(
+                    (fd - w3[ir].dq3).abs() <= 1.0e-7 * fd.abs().max(1.0),
+                    "z={z} ir={ir}: dq3 {:.6e} vs FD {fd:.6e}",
+                    w3[ir].dq3
+                );
+                let fdm = (w3p[ir].dq_dcn - w3m[ir].dq_dcn) / (2.0 * h);
+                assert!(
+                    (fdm - w3[ir].dq2_dcn).abs() <= 1.0e-7 * fdm.abs().max(1.0),
+                    "z={z} ir={ir}: dq2_dcn vs FD"
+                );
+            }
+        }
+    }
 }

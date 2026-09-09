@@ -12,6 +12,27 @@
 //! code (see eeqbc.rs). `VDWRAD_PAIR` is the packed lower-triangular pairwise
 //! table (raw values in the model's mixed-unit convention); index it with
 //! `vdw_pair_index(z1, z2)`.
+//!
+//! Upstream notice (verbatim, `src/mctc/data/paulingen.f90` and
+//! `src/mctc/data/vdwrad.f90`; the upstream repository has no NOTICE file and
+//! no copyright line, so this is the complete attribution notice required by
+//! Apache-2.0 § 4(b); see `NOTICE` § 5 and `LICENSES/Apache-2.0.txt`):
+//!
+//! ```text
+//! ! This file is part of mctc-lib.
+//! !
+//! ! Licensed under the Apache License, Version 2.0 (the "License");
+//! ! you may not use this file except in compliance with the License.
+//! ! You may obtain a copy of the License at
+//! !
+//! !     http://www.apache.org/licenses/LICENSE-2.0
+//! !
+//! ! Unless required by applicable law or agreed to in writing, software
+//! ! distributed under the License is distributed on an "AS IS" BASIS,
+//! ! WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//! ! See the License for the specific language governing permissions and
+//! ! limitations under the License.
+//! ```
 #![allow(clippy::approx_constant, clippy::large_const_arrays)]
 
 /// Raw Pauling electronegativities (Z 1..=103 at slot Z-1, F = 3.98).

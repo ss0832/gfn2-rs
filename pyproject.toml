@@ -4,30 +4,117 @@ build-backend = "maturin"
 
 [project]
 name = "gfn2-rs-python"
-version = "0.4.5"
+version = "0.6.1"
 description = "Python and ASE interface for the native Rust GFN2-RS implementation"
 requires-python = ">=3.9,<3.15"
 # PEP 639: SPDX license expression + explicit license files (the deprecated
 # `license = { text = ... }` table form and redundant `License ::` classifier are gone).
+# NOTE: do NOT re-add a `License :: OSI Approved :: ...` classifier — PEP 639
+# tooling (maturin >= 1.9, setuptools >= 77) errors out when an SPDX `license`
+# expression and a `License ::` classifier are both present.
 license = "GPL-3.0-or-later"
-license-files = ["LICENSE"]
+# PEP 639 `license-files`: everything listed lands in the wheel's
+# `dist-info/licenses/`. The compiled `_native` module embeds LGPL-3.0 data
+# (xtb parameters, tblite spin constants, dftd4 tables) and Apache-2.0 data
+# (multicharge, mctc-lib) and statically links ~65 MIT/Apache-2.0 Rust crates;
+# their licence texts (`LICENSES/`), the verbatim upstream notices (`NOTICE`),
+# the provenance record (`THIRD_PARTY_NOTICES.md`) and the per-crate notices
+# (`THIRD_PARTY_LICENSES_RUST.md`) therefore have to travel with the binary.
+# `tests/attribution.rs` pins this list.
+license-files = [
+  "LICENSE",
+  "NOTICE",
+  "THIRD_PARTY_NOTICES.md",
+  "THIRD_PARTY_LICENSES_RUST.md",
+  "LICENSES/*",
+]
 authors = [{ name = "ss0832" }]
 readme = "README.md"
+keywords = [
+  "gfn2-xtb",
+  "xtb",
+  "tight-binding",
+  "semiempirical",
+  "quantum-chemistry",
+  "computational-chemistry",
+  "electronic-structure",
+  "ase",
+  "rust",
+  "periodic-boundary-conditions",
+]
 classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
   "Programming Language :: Rust",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: Implementation :: CPython",
+  "Topic :: Scientific/Engineering :: Chemistry",
+  "Topic :: Scientific/Engineering :: Physics",
+  # Not "OS Independent": pyo3 is built without abi3 here, so every wheel is
+  # specific to one CPython minor version AND one platform.
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
 ]
 dependencies = []
+
+# TODO(maintainer): no public repository/homepage URL exists for this project
+# yet. Fill these in (and uncomment) before uploading to PyPI; they are left
+# commented rather than pointed at an invented URL so the release never ships a
+# dead link.
+# [project.urls]
+# Homepage = "https://github.com/<owner>/gfn2-rs"
+# Repository = "https://github.com/<owner>/gfn2-rs"
+# Changelog = "https://github.com/<owner>/gfn2-rs/blob/main/CHANGELOG.md"
+# Issues = "https://github.com/<owner>/gfn2-rs/issues"
 
 [project.optional-dependencies]
 ase = ["ase>=3.22", "numpy>=1.22"]
 test = ["pytest>=8", "ase>=3.22", "numpy>=1.22"]
+
+# PEP 621 console scripts (maturin honours them): installing the wheel puts the
+# native CLI drivers on PATH, running exactly the same Rust code as the
+# cargo-built `gfn2_rs`, `nn_train` and `nn_eval` binaries.
+[project.scripts]
+gfn2-rs = "gfn2_rs._cli:gfn2_rs_main"
+gfn2-nn-train = "gfn2_rs._cli:nn_train_main"
+gfn2-nn-eval = "gfn2_rs._cli:nn_eval_main"
 
 [tool.maturin]
 bindings = "pyo3"
 features = ["python"]
 module-name = "gfn2_rs._native"
 python-source = "python"
+# `maturin develop` leaves build artifacts inside the python-source tree
+# (MSVC debug symbols, compiled bytecode). Without this they are copied verbatim
+# into the wheel -- `gfn2_rs_core.pdb` alone added 1.4 MB of dead weight, and the
+# `.pyc` files are stale the moment the interpreter differs. The freshly linked
+# extension module is placed by maturin itself and is unaffected by these globs.
+#
+#
+# These entries govern the WHEEL, whose payload is the `python-source` tree
+# plus the freshly linked extension module. The SDIST needs no entries here:
+# maturin drives `cargo package`, and `Cargo.toml` now carries an `include`
+# whitelist, so nothing reaches the sdist that is not named there. Keeping a
+# second, weaker blacklist beside that whitelist would only invite the two to
+# disagree.
+#
+# NOTE: that same "whole python-source tree" rule is what puts the trained
+# NN-xTB model (`python/gfn2_rs/models/*.gfn2nn`, ~7.3 MiB) into the wheel, so
+# `pip install` alone is enough to run the EXPERIMENTAL NN-xTB path through
+# `gfn2_rs.bundled_model_path()`. Do NOT add a blanket `python/gfn2_rs/models/**`
+# exclusion here to trim the wheel: `tests/test_python_api.py` and
+# `tests/attribution.rs` both fail without it, on purpose.
+exclude = [
+  "python/gfn2_rs/__pycache__/**/*",
+  "python/gfn2_rs/*.pdb",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

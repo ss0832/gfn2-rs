@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 extern crate gfn2_rs_core as gfn2_rs;
 use gfn2_rs::{
-    native_analytic_gradient, resolve_param_path, run_electronic_core, ElectronicOptions,
-    Gfn2Error, Gfn2Parameters, Gfn2PbcModel, NativeAnalyticGradientOptions, OneCenterDMode,
+    native_analytic_gradient, run_electronic_core, ElectronicOptions, Gfn2Error, Gfn2Parameters,
+    Gfn2PbcModel, NativeAnalyticGradientOptions, OneCenterDMode,
     OneCenterDOptions, ParameterTarget, PeriodicSystem, RangeSeparationOptions, Result, Vec3,
     GFN2_PARAM_ENV,
 };
@@ -60,9 +60,8 @@ fn main() {
 
 fn run() -> Result<()> {
     let cli = Cli::parse(env::args().skip(1).collect())?;
-    let param_path =
-        resolve_param_path((!cli.param_path.is_empty()).then_some(cli.param_path.as_str()))?;
-    let mut params = Gfn2Parameters::from_file(&param_path)?;
+    let param_arg = (!cli.param_path.is_empty()).then_some(cli.param_path.as_str());
+    let mut params = Gfn2Parameters::load(param_arg)?;
     for assignment in &cli.assignments {
         assignment.target.set_value(&mut params, assignment.value)?;
     }
@@ -721,10 +720,11 @@ fn parse_usize(text: &str, flag: &str) -> Result<usize> {
 fn print_usage() {
     eprintln!(
         "Usage:
-  param_deriv --param FILE --xyz structure.xyz --target glob:a1 [options]
-  param_deriv --param FILE --set elem:8:REPA=1.2 --write-param fitted.txt
+  param_deriv [--param FILE] --xyz structure.xyz --target glob:a1 [options]
+  param_deriv [--param FILE] --set elem:8:REPA=1.2 --write-param fitted.txt
 
-If --param is omitted, {GFN2_PARAM_ENV} is used.
+--param is optional: the parameter file is resolved as --param FILE, then
+{GFN2_PARAM_ENV}, then the bundled param_gfn2-xtb.txt embedded in this binary.
 
 Targets:
   glob:name
@@ -744,7 +744,20 @@ Options:
   --step H --relative-step
   --gradients|--forces --stress
   --charge Q --uhf N --max-scf N --scf-tol X --mix X
+  --etemp T                         electronic temperature in K (default 300, the GFN2 reference)
   --no-d4 --no-d4-atm --no-aes
-  --angstrom --bohr"
+  --angstrom --bohr
+
+Experimental corrections (non-periodic only; same meaning as the main gfn2_rs CLI):
+  --experimental-lc                 experimental range-separated exchange (LC-omega-xTB-style)
+  --lc-omega W                      range-separation omega in bohr^-1 (default 0.3)
+  --lc-exx-sr C --lc-exx-lr C       short-/long-range exact-exchange coefficients (default 0 / 1)
+  --lc-one-center-d off|orbital-only|d-only
+                                    experimental omega-independent onsite Fock exchange (OFX)
+  --q4 C | --fourth-order C         experimental parameter-free on-site 4th-order charge term;
+                                    gamma4 = C * kappa^2 / eta (C=0 default = standard GFN2)
+  --deriv-option omega|exx-sr|exx-lr|q4
+                                    also finite-difference the observables w.r.t. this
+                                    non-parameter-file knob (repeatable)"
     );
 }

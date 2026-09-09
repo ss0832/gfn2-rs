@@ -10,6 +10,21 @@ use std::collections::HashMap;
 // ("for consistency"); the GFN2 self-energies and CN shifts were fit against it,
 // so reproducing GFN2 requires the same factor (a ~4.4e-8 relative offset
 // otherwise propagates into every H0 diagonal and CN shift).
+//
+// This is the SINGLE eV -> Hartree constant for every GFN2 *parameter* the
+// crate converts: the H0 diagonal `hdiag_ha` below AND the coordination-number
+// self-energy slope `dhdiag/dCN = -0.1 kcn EV_TO_HARTREE`. Both halves of
+// `hdiag(CN) = hdiag_ha - 0.1 kcn CN EV_TO_HARTREE` must use it, in the SCF
+// (`electronic::scc_common::ao_hdiag_with_cn`) and in every path that
+// differentiates that H0: `native_gradient`, `cphf`, `electronic::bloch`,
+// `hessian_pulay`, `third_derivatives::response3`, `nn::param_grad`. A single
+// site on the CODATA value silently desynchronizes the analytic derivatives
+// from the matrix the SCF actually built - see the CHANGELOG entry for the
+// CN-shift unification.
+//
+// The CODATA value is still correct for REPORTING computed results in eV
+// (`python.rs::HARTREE_TO_EV`); that is a unit conversion for output, not a
+// parameter conversion, and must not be unified with this constant.
 pub const EV_TO_HARTREE: f64 = 1.0 / 27.211_385_05;
 
 /// `nprim = 0` means: use the standard GFN2-xTB primitive-count rule.
@@ -121,7 +136,17 @@ impl BasisSet {
         let mut aos = Vec::new();
         let mut shells_out = Vec::new();
         let mut reference_electrons = Vec::with_capacity(system.atoms.len());
-        let mut template_cache: HashMap<
+        // Cache key: element Z, shell slot, primitive count.
+        //
+        // Sharing is only sound when the Slater exponents are element-wise. An
+        // NN-xTB overlay makes them PER ATOM, so no two atoms could ever share
+        // a template; keying on the atom index expressed that, but it also
+        // meant every lookup missed while still paying `template.clone()` to
+        // insert an entry nothing would ever read. The basis is rebuilt once
+        // per finite-difference probe on the NN path, so that was a wasted
+        // clone of the primitive/component vectors for every shell of every
+        // probe. The cache is therefore simply DISABLED under an overlay.
+        let template_cache: HashMap<
             (u8, usize, usize),
             (
                 Vec<(&'static str, Vec<CartesianComponent>)>,
@@ -131,8 +156,15 @@ impl BasisSet {
                 f64,
             ),
         > = HashMap::new();
+        // `None` disables the cache entirely (see above).
+        let mut template_cache = if params.atom_overlay.is_some() {
+            None
+        } else {
+            Some(template_cache)
+        };
         for (atom_index, atom) in system.atoms.iter().enumerate() {
-            let elem = params.element(atom.z)?;
+            let elem = params.element_for_atom(atom_index, atom.z)?;
+
             let mut atom_ref = 0.0;
             // First-occurrence-of-l tracker for the structural valence flag
             // (xtb `generateValenceShellData`): the first shell of each angular
@@ -150,9 +182,12 @@ impl BasisSet {
                 let is_valence = !seen_l[l_index];
                 seen_l[l_index] = true;
                 let cache_key = (atom.z, shell_param_index, options.nprim);
+                let cached = template_cache
+                    .as_ref()
+                    .and_then(|c| c.get(&cache_key).cloned());
                 let (components, nprim, base_primitives, shell_ref, per_ao_ref) =
-                    match template_cache.get(&cache_key) {
-                        Some(template) => template.clone(),
+                    match cached {
+                        Some(template) => template,
                         None => {
                             let components = spherical_components(shell.l)?;
                             let nprim = if options.nprim == AUTO_NPRIM {
@@ -175,7 +210,9 @@ impl BasisSet {
                             };
                             let template =
                                 (components, nprim, base_primitives, shell_ref, per_ao_ref);
-                            template_cache.insert(cache_key, template.clone());
+                            if let Some(cache) = template_cache.as_mut() {
+                                cache.insert(cache_key, template.clone());
+                            }
                             template
                         }
                     };

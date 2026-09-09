@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::coordination::{
-    coordination_numbers, coordination_with_derivatives, CoordinationOptions,
+    CoordinationOptions,
 };
 use crate::cutoff::SmoothCutoff;
-use crate::data_tables::{multipole_radius_bohr, multipole_valence_cn};
 use crate::error::{Gfn2Error, Result};
 use crate::ko_ewald::{periodic_dimensionality, PeriodicDimensionality};
 use crate::lattice::Lattice;
@@ -18,10 +17,39 @@ use std::f64::consts::PI;
 
 const DIST_EPS: f64 = 1.0e-12;
 const NEUTRAL_EPS: f64 = 1.0e-8;
-const AES_REAL_MUMU_SIGN: f64 = -1.0;
-const AES_QTHETA_COEFF: f64 = 1.0 / 3.0;
+// Shared with the frozen AES Hessian (hessian::aes) so the second-derivative
+// kernel can never drift from the energy convention again (a private duplicate
+// of AES_QTHETA_COEFF with a flipped sign was a ~9e-3 Eh/bohr^2 Hessian bug).
+pub(crate) const AES_REAL_MUMU_SIGN: f64 = -1.0;
+pub(crate) const AES_QTHETA_COEFF: f64 = 1.0 / 3.0;
+/// Sign the reciprocal-space charge-quadrupole kernel carries relative to the
+/// real-space one.
+///
+/// A real-space term is built from `H_ab = d^2/dr_a dr_b [erfc(alpha r)/r]`; the
+/// matching reciprocal term is built from `G_a G_b`. Those two are NOT the same
+/// object up to a positive factor: Poisson summation gives
+/// `sum_L d^2/dr_a dr_b [erf(alpha r)/r] = -(1/V) sum_G F(G) G_a G_b e^{iG.r}`,
+/// so a reciprocal kernel written with `+G_a G_b` is the negative of the
+/// real-space convention written with `+H_ab`.
+///
+/// The dipole-dipole channel already absorbs that minus, on the real-space side,
+/// in [`AES_REAL_MUMU_SIGN`] — which is why its reciprocal energy is the
+/// positive-definite `coeff * |S_mu|^2`. The charge-quadrupole channel uses
+/// `+AES_QTHETA_COEFF` in real space, so the minus has to live here instead.
+///
+/// Getting this wrong does not show up in any derivative-vs-finite-difference
+/// test, because those differentiate the same (wrong) energy; it shows up as a
+/// dependence of the total energy on the Ewald splitting parameter, since real
+/// and reciprocal space then no longer add up to one kernel. Measured before
+/// this constant existed: 4.07e-4 Eh over alpha 0.16..0.32 on water in a 14 bohr
+/// cube, vanishing to 5.3e-15 Eh with the charge-quadrupole channel masked off.
+pub(crate) const AES_RECIP_QTHETA_SIGN: f64 = -1.0;
 const DEFAULT_AES_CN_CUTOFF: f64 = 30.0;
-const DEFAULT_PBC_AES_SWITCH_WIDTH: f64 = 2.0;
+/// pub(crate): `hessian::aes` reads the SAME `GFN2_PBC_AES_SWITCH_WIDTH`
+/// knob, and the two share one cache entry (see `defaults::cached_env`), so
+/// they must agree on the fallback or one of them would silently observe the
+/// other's default.
+pub(crate) const DEFAULT_PBC_AES_SWITCH_WIDTH: f64 = 2.0;
 
 #[inline]
 fn charged_background_allowed(
@@ -94,36 +122,42 @@ fn parse_aes_component_mask(raw: &str) -> AesComponentMask {
 /// fallback; `GFN2_AES_REAL_COMPONENTS`, `GFN2_AES_RECIP_COMPONENTS`, and
 /// `GFN2_AES_DAMPING_COMPONENTS` override it section-locally so diagnostics can
 /// isolate real-space, reciprocal-space, and damping tensors independently.
-fn aes_component_mask_for_section(section: &str) -> AesComponentMask {
-    let section_key = format!("GFN2_AES_{}_COMPONENTS", section);
-    if let Ok(raw) = env::var(section_key) {
-        return parse_aes_component_mask(&raw);
-    }
-    if let Ok(raw) = env::var("GFN2_AES_COMPONENTS") {
-        return parse_aes_component_mask(&raw);
-    }
-    AesComponentMask::all()
+/// Cached per section: these masks are consulted on every AES evaluation, so
+/// once per SCC iteration per worker, and an uncached `env::var` there
+/// serializes the whole rayon pool on the process environment lock (see
+/// [`crate::defaults::cached_by_key`]). `section` is a `'static` literal so
+/// it can serve as the cache key; the value still comes from the
+/// section-local variable first and the global fallback second.
+fn aes_component_mask_for_section(section: &'static str) -> AesComponentMask {
+    crate::defaults::cached_by_key(section, || {
+        if let Ok(raw) = env::var(format!("GFN2_AES_{section}_COMPONENTS")) {
+            return parse_aes_component_mask(&raw);
+        }
+        if let Ok(raw) = env::var("GFN2_AES_COMPONENTS") {
+            return parse_aes_component_mask(&raw);
+        }
+        AesComponentMask::all()
+    })
 }
 
 fn aes_component_mask_from_env() -> AesComponentMask {
     aes_component_mask_for_section("DIRECT")
 }
 
-fn aes_env_truthy(key: &str) -> bool {
-    match env::var(key) {
-        Ok(v) => matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ),
-        Err(_) => false,
-    }
+/// Cached for the same reason as [`aes_component_mask_for_section`].
+fn aes_section_disabled(name: &'static str) -> bool {
+    crate::defaults::cached_by_key(name, || {
+        match env::var(format!("GFN2_AES_DISABLE_{name}")) {
+            Ok(v) => matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            ),
+            Err(_) => false,
+        }
+    })
 }
 
-fn aes_section_disabled(name: &str) -> bool {
-    aes_env_truthy(&format!("GFN2_AES_DISABLE_{}", name))
-}
-
-fn aes_section_disabled_any(names: &[&str]) -> bool {
+fn aes_section_disabled_any(names: &[&'static str]) -> bool {
     names.iter().any(|name| aes_section_disabled(name))
 }
 
@@ -196,8 +230,13 @@ pub fn direct_aes_potentials(
         } else {
             effective_cutoff.max(DEFAULT_AES_CN_CUTOFF)
         };
-    let cn = coordination_numbers(system, cn_cutoff)?;
-    let radii = multipole_damping_radii(system, &cn, damping.shift, damping.kexp, damping.rmax);
+    let cn = crate::coordination::coordination_numbers_with_radii(
+        system,
+        cn_cutoff,
+        &crate::coordination::cn_radii_for_system(params, system)?,
+    )?;
+    let radii =
+        multipole_damping_radii(params, system, &cn, damping.shift, damping.kexp, damping.rmax)?;
     let mut out = AesPotentials::zeros(nat);
 
     for_each_directed_short_range_pair(system, effective_cutoff, |pair| {
@@ -225,6 +264,142 @@ pub fn direct_aes_potentials(
 
     add_onsite_polarization(system, params, multipoles, &mut out)?;
     Ok(out.finish())
+}
+
+/// Exact partials of the DIRECT (molecular) AES pair energy with respect to the
+/// five learnable damping globals, in the order
+/// `[aesdmp3, aesdmp5, aesexp, aesshift, aesrmax]`, at frozen atomic
+/// multipoles. NN-xTB parameter training (`crate::nn::param_grad`).
+///
+/// The on-site polarization term uses none of the five and is omitted; the CN
+/// entering the damping radii is a pure geometry function, so it is a constant
+/// here. Molecular only — the Ewald AES path splits the same kernel across
+/// real/reciprocal/damping sections and is not differentiated here.
+/// ...and the two PER-ATOM damping radius heads:
+/// `(globals[5], dE/d(mprad)[nat], dE/d(mpvcn)[nat])`.
+///
+/// The walk already forms the per-atom radius adjoint `dE/dR_i` on its way to
+/// the three radius globals; the two atom-resolved heads are that same adjoint
+/// against two more chains, so they cost nothing extra. With
+/// `R_i = R0_i + (rmax - R0_i) s_i`:
+///
+/// * `dR_i/dR0_i = 1 - s_i` — the radius is AFFINE in `R0`, since `s` does not
+///   depend on it;
+/// * `dR_i/dvCN_i == dR_i/dshift` — `vCN` and `shift` reach the model only
+///   through the single combination `CN_i - vCN_i - shift`, so the two
+///   derivative operators are identical (to all orders, which is also why the
+///   NN Hessian's `RadiusJet` copies the whole `shift` row into its `vcn` row).
+pub(crate) fn direct_aes_damping_partials_with_atom_radii(
+    system: &PeriodicSystem,
+    params: &Gfn2Parameters,
+    multipoles: &[AtomicMultipole],
+    cutoff: f64,
+) -> Result<([f64; 5], Vec<f64>, Vec<f64>)> {
+    let nat = system.atoms.len();
+    if multipoles.len() != nat {
+        return Err(Gfn2Error::InvalidInput(format!(
+            "got {} multipoles for {} atoms",
+            multipoles.len(),
+            nat
+        )));
+    }
+    let damping = params.multipole_damping()?;
+    let effective_cutoff = direct_aes_effective_cutoff(system, cutoff)?;
+    let cn_cutoff =
+        if system.lattice.is_none() && (effective_cutoff <= 0.0 || !effective_cutoff.is_finite()) {
+            0.0
+        } else {
+            effective_cutoff.max(DEFAULT_AES_CN_CUTOFF)
+        };
+    let cn = crate::coordination::coordination_numbers_with_radii(
+        system,
+        cn_cutoff,
+        &crate::coordination::cn_radii_for_system(params, system)?,
+    )?;
+    let radii =
+        multipole_damping_radii(params, system, &cn, damping.shift, damping.kexp, damping.rmax)?;
+    // R_i = base + (rmax - base)/(1 + exp(-kexp (CN_i - vCN_i - shift)))
+    let mut dradius = vec![[0.0_f64; 3]; nat]; // [d/dkexp, d/dshift, d/drmax]
+    // `dR_i/dR0_i = 1 - s_i` (the radius is affine in the base radius).
+    let mut dradius_dr0 = vec![0.0_f64; nat];
+    for (i, atom) in system.atoms.iter().enumerate() {
+        let base = params.multipole_radius_for_atom(i, atom.z)?;
+        let vcn = params.multipole_valence_cn_for_atom(i, atom.z)?;
+        let arg = cn.get(i).copied().unwrap_or(0.0) - vcn - damping.shift;
+        let t = (-damping.kexp * arg).exp();
+        let denom = (1.0 + t) * (1.0 + t);
+        dradius[i] = [
+            (damping.rmax - base) * arg * t / denom,
+            -(damping.rmax - base) * damping.kexp * t / denom,
+            1.0 / (1.0 + t),
+        ];
+        dradius_dr0[i] = t / (1.0 + t);
+    }
+    let mask = aes_component_mask_from_env();
+    let mut out = [0.0_f64; 5];
+    let mut denergy_dradius = vec![0.0_f64; nat];
+    for_each_directed_short_range_pair(system, effective_cutoff, |pair| {
+        let i = pair.i;
+        let j = pair.j;
+        let r_ij = -pair.dr;
+        let (grad, hess) = screened_grad_hessian(r_ij, 0.0);
+        let mi = multipoles[i];
+        let mj = multipoles[j];
+        // Kernel groups exactly as `accumulate_pair_with_kernels` weights them.
+        let mut e3 = 0.0;
+        let mut e5 = 0.0;
+        if mask.qmu {
+            e3 += mj.charge * mi.dipole.dot(grad) - mi.charge * mj.dipole.dot(grad);
+        }
+        if mask.mumu {
+            e5 += AES_REAL_MUMU_SIGN * mi.dipole.dot(hess.mul_vec(mj.dipole));
+        }
+        if mask.qtheta {
+            e5 += AES_QTHETA_COEFF
+                * (mi.charge * mj.quadrupole.contract_hessian(hess)
+                    + mj.charge * mi.quadrupole.contract_hessian(hess));
+        }
+        let r_safe = pair.r.max(DIST_EPS);
+        let rho = (0.5 * (radii[i] + radii[j]) / r_safe).max(0.0);
+        let (d3_dexp, d3_dr) = aes_damping_parameter_partials(rho, r_safe, damping.dmp3);
+        let (d5_dexp, d5_dr) = aes_damping_parameter_partials(rho, r_safe, damping.dmp5);
+        out[0] += 0.5 * d3_dexp * e3;
+        out[1] += 0.5 * d5_dexp * e5;
+        // f depends on R_i and R_j through 0.5(R_i + R_j) alone.
+        let de_dr = 0.5 * (d3_dr * e3 + d5_dr * e5);
+        denergy_dradius[i] += de_dr;
+        denergy_dradius[j] += de_dr;
+        Ok(())
+    })?;
+    let mut d_mprad = vec![0.0_f64; nat];
+    let mut d_mpvcn = vec![0.0_f64; nat];
+    for i in 0..nat {
+        for (slot, d) in dradius[i].iter().enumerate() {
+            out[2 + slot] += denergy_dradius[i] * d;
+        }
+        d_mprad[i] = denergy_dradius[i] * dradius_dr0[i];
+        // `d/dvCN == d/dshift`: both enter only through `CN - vCN - shift`.
+        d_mpvcn[i] = denergy_dradius[i] * dradius[i][1];
+    }
+    Ok((out, d_mprad, d_mpvcn))
+}
+
+/// `(df/d(dmp), df/dR_i)` of `f = 1/(1 + 6 rho^dmp)` with
+/// `rho = 0.5 (R_i + R_j)/r`. The radius partial mirrors
+/// [`aes_radial_damping_derivatives`].
+#[inline]
+fn aes_damping_parameter_partials(rho: f64, r: f64, dmp: f64) -> (f64, f64) {
+    if rho <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let rho_d = rho.powf(dmp);
+    let denom = 1.0 + 6.0 * rho_d;
+    let df_ddmp = -6.0 * rho_d * rho.ln() / (denom * denom);
+    if dmp == 0.0 {
+        return (df_ddmp, 0.0);
+    }
+    let df_dri = -6.0 * dmp * rho.powf(dmp - 1.0) / (denom * denom) * (0.5 / r);
+    (df_ddmp, df_dri)
 }
 
 /// Explicit Cartesian derivative of the direct AES pair kernel at fixed atomic
@@ -256,27 +431,30 @@ pub fn direct_aes_explicit_gradient_stress(
         } else {
             effective_cutoff.max(DEFAULT_AES_CN_CUTOFF)
         };
-    let cn_deriv = coordination_with_derivatives(
+    let cn_deriv = crate::coordination::coordination_with_derivatives_and_radii(
         system,
         CoordinationOptions {
             cutoff: cn_cutoff,
             ..CoordinationOptions::default()
         },
+        &crate::coordination::cn_radii_for_system(params, system)?,
     )?;
     let radii = multipole_damping_radii(
+        params,
         system,
         &cn_deriv.cn,
         damping.shift,
         damping.kexp,
         damping.rmax,
-    );
+    )?;
     let dradius_dcn = multipole_damping_radius_cn_derivatives(
+        params,
         system,
         &cn_deriv.cn,
         damping.shift,
         damping.kexp,
         damping.rmax,
-    );
+    )?;
 
     let mut grad = vec![Vec3::zero(); nat];
     let mut sigma = [[0.0_f64; 3]; 3];
@@ -427,24 +605,27 @@ fn aes_pair_symmetric_dual_gradient(
     }
 }
 
+/// dR_i/dCN_i of the damping radii. Reads the per-atom base/vcn through
+/// `params` for the same reason as [`multipole_damping_radii`].
 #[inline]
 fn multipole_damping_radius_cn_derivatives(
+    params: &Gfn2Parameters,
     system: &PeriodicSystem,
     cn: &[f64],
     shift: f64,
     kexp: f64,
     rmax: f64,
-) -> Vec<f64> {
+) -> Result<Vec<f64>> {
     system
         .atoms
         .iter()
         .enumerate()
         .map(|(i, atom)| {
-            let base = multipole_radius_bohr(atom.z);
-            let vcn = multipole_valence_cn(atom.z);
+            let base = params.multipole_radius_for_atom(i, atom.z)?;
+            let vcn = params.multipole_valence_cn_for_atom(i, atom.z)?;
             let arg = cn.get(i).copied().unwrap_or(0.0) - vcn - shift;
             let t = (-kexp * arg).exp();
-            (rmax - base) * kexp * t / (1.0 + t).powi(2)
+            Ok((rmax - base) * kexp * t / (1.0 + t).powi(2))
         })
         .collect()
 }
@@ -653,7 +834,7 @@ fn direct_aes_effective_cutoff(system: &PeriodicSystem, requested_cutoff: f64) -
     }
     match periodic_dimensionality(system.lattice.as_ref()) {
         PeriodicDimensionality::ZeroD => Ok(0.0),
-        PeriodicDimensionality::OneD => Err(Gfn2Error::InvalidInput(
+        PeriodicDimensionality::OneD { .. } => Err(Gfn2Error::InvalidInput(
             "direct AES for 1D periodic systems is a finite-range fallback; pass an explicit positive --aes-cutoff or implement/use a validated 1D long-range backend".to_string(),
         )),
         PeriodicDimensionality::TwoD { .. } | PeriodicDimensionality::ThreeD => Err(Gfn2Error::InvalidInput(
@@ -803,8 +984,13 @@ pub fn prepare_ewald_aes_potential_cache(
     } else {
         ewald.real_cutoff.max(1.0e-8)
     };
-    let cn = coordination_numbers(system, cutoff.max(DEFAULT_AES_CN_CUTOFF))?;
-    let radii = multipole_damping_radii(system, &cn, damping.shift, damping.kexp, damping.rmax);
+    let cn = crate::coordination::coordination_numbers_with_radii(
+        system,
+        cutoff.max(DEFAULT_AES_CN_CUTOFF),
+        &crate::coordination::cn_radii_for_system(params, system)?,
+    )?;
+    let radii =
+        multipole_damping_radii(params, system, &cn, damping.shift, damping.kexp, damping.rmax)?;
     let switch = pbc_aes_switch(system, cutoff)?;
     let mut damping_pairs = Vec::new();
     for_each_directed_short_range_pair(system, cutoff, |pair| {
@@ -856,8 +1042,8 @@ pub fn prepare_ewald_aes_potential_cache(
 
     let mut dipole_kernels = Vec::with_capacity(system.atoms.len());
     let mut quadrupole_kernels = Vec::with_capacity(system.atoms.len());
-    for atom in &system.atoms {
-        let elem = params.element(atom.z)?;
+    for (i, atom) in system.atoms.iter().enumerate() {
+        let elem = params.element_for_atom(i, atom.z)?;
         dipole_kernels.push(elem.dipole_kernel_model());
         quadrupole_kernels.push(elem.quadrupole_kernel_model());
     }
@@ -926,7 +1112,7 @@ impl EwaldAesPotentialCache {
                     let kgmu = term.g.dot(m.dipole);
                     cmu[i] = Complex::new(-kgmu * expikr.im, kgmu * expikr.re);
                     let kqk = m.quadrupole.contract_vecs(term.g, term.g);
-                    cqt[i] = expikr * (AES_QTHETA_COEFF * kqk);
+                    cqt[i] = expikr * (AES_RECIP_QTHETA_SIGN * AES_QTHETA_COEFF * kqk);
                     sq += cq[i];
                     smu += cmu[i];
                     sqt += cqt[i];
@@ -1103,7 +1289,7 @@ pub fn ewald_aes_explicit_gradient(
     .0)
 }
 
-fn fully_periodic_clone(system: &PeriodicSystem) -> Result<PeriodicSystem> {
+pub(crate) fn fully_periodic_clone(system: &PeriodicSystem) -> Result<PeriodicSystem> {
     let lattice = system
         .lattice
         .as_ref()
@@ -1114,7 +1300,7 @@ fn fully_periodic_clone(system: &PeriodicSystem) -> Result<PeriodicSystem> {
     ))
 }
 
-fn slab_normal(lattice: &Lattice, nonperiodic_axis: usize) -> Result<Vec3> {
+pub(crate) fn slab_normal(lattice: &Lattice, nonperiodic_axis: usize) -> Result<Vec3> {
     let axes = match nonperiodic_axis {
         0 => (1, 2),
         1 => (2, 0),
@@ -1133,7 +1319,7 @@ fn slab_normal(lattice: &Lattice, nonperiodic_axis: usize) -> Result<Vec3> {
     Ok(n / norm)
 }
 
-fn slab_background_center(
+pub(crate) fn slab_background_center(
     system: &PeriodicSystem,
     normal: Vec3,
     total_charge: f64,
@@ -1179,15 +1365,15 @@ fn add_screened_real_aes(
     })
 }
 
-fn pbc_aes_switch(system: &PeriodicSystem, cutoff: f64) -> Result<Option<SmoothCutoff>> {
+pub(crate) fn pbc_aes_switch(system: &PeriodicSystem, cutoff: f64) -> Result<Option<SmoothCutoff>> {
     if system.lattice.is_none() {
         return Ok(None);
     }
-    let width = std::env::var("GFN2_PBC_AES_SWITCH_WIDTH")
-        .ok()
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(DEFAULT_PBC_AES_SWITCH_WIDTH)
-        .max(0.0);
+    let width = crate::defaults::cached_env("GFN2_PBC_AES_SWITCH_WIDTH", |v| {
+        v.and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(DEFAULT_PBC_AES_SWITCH_WIDTH)
+            .max(0.0)
+    });
     if width <= 0.0 {
         return Ok(None);
     }
@@ -1217,8 +1403,13 @@ fn add_damping_correction(
     } else {
         ewald.real_cutoff.max(1.0e-8)
     };
-    let cn = coordination_numbers(system, cutoff.max(DEFAULT_AES_CN_CUTOFF))?;
-    let radii = multipole_damping_radii(system, &cn, damping.shift, damping.kexp, damping.rmax);
+    let cn = crate::coordination::coordination_numbers_with_radii(
+        system,
+        cutoff.max(DEFAULT_AES_CN_CUTOFF),
+        &crate::coordination::cn_radii_for_system(params, system)?,
+    )?;
+    let radii =
+        multipole_damping_radii(params, system, &cn, damping.shift, damping.kexp, damping.rmax)?;
     let switch = pbc_aes_switch(system, cutoff)?;
     for_each_directed_short_range_pair(system, cutoff, |pair| {
         let i = pair.i;
@@ -1293,27 +1484,30 @@ fn add_damping_correction_gradient_stress(
     } else {
         ewald.real_cutoff.max(1.0e-8)
     };
-    let cn_deriv = coordination_with_derivatives(
+    let cn_deriv = crate::coordination::coordination_with_derivatives_and_radii(
         system,
         CoordinationOptions {
             cutoff: cutoff.max(DEFAULT_AES_CN_CUTOFF),
             ..CoordinationOptions::default()
         },
+        &crate::coordination::cn_radii_for_system(params, system)?,
     )?;
     let radii = multipole_damping_radii(
+        params,
         system,
         &cn_deriv.cn,
         damping.shift,
         damping.kexp,
         damping.rmax,
-    );
+    )?;
     let dradius_dcn = multipole_damping_radius_cn_derivatives(
+        params,
         system,
         &cn_deriv.cn,
         damping.shift,
         damping.kexp,
         damping.rmax,
-    );
+    )?;
     let switch = pbc_aes_switch(system, cutoff)?;
     let mut denergy_dcn = vec![0.0_f64; system.atoms.len()];
 
@@ -1393,7 +1587,7 @@ fn add_reciprocal_aes_gradient_stress(
             let kgmu = g.dot(multipoles[i].dipole);
             cmu[i] = Complex::new(-kgmu * expikr.im, kgmu * expikr.re);
             let kqk = multipoles[i].quadrupole.contract_vecs(g, g);
-            cqt[i] = expikr * (AES_QTHETA_COEFF * kqk);
+            cqt[i] = expikr * (AES_RECIP_QTHETA_SIGN * AES_QTHETA_COEFF * kqk);
             sq += cq[i];
             smu += cmu[i];
             sqt += cqt[i];
@@ -1421,7 +1615,7 @@ fn add_reciprocal_aes_gradient_stress(
                     + exp_dual.i_times() * kgmu;
             let sqt_d =
                 ComplexDual3::from_complex(Complex::new(sqt.re - cqt[i].re, sqt.im - cqt[i].im))
-                    + exp_dual * (AES_QTHETA_COEFF * kqk);
+                    + exp_dual * (AES_RECIP_QTHETA_SIGN * AES_QTHETA_COEFF * kqk);
 
             let mut e = Dual3::from(0.0);
             if mask.qmu {
@@ -1453,22 +1647,27 @@ fn add_slab_surface_aes_gradient_stress(
         Gfn2Error::InvalidInput("slab AES surface gradient requested without a lattice".to_string())
     })?;
     let normal = slab_normal(lattice, nonperiodic_axis)?;
-    let total_charge: f64 = multipoles.iter().map(|m| m.charge).sum();
-    let background_center = slab_background_center(system, normal, total_charge, charged_cell)?;
-    let mn = multipoles
-        .iter()
-        .zip(system.atoms.iter())
-        .map(|(m, atom)| {
-            m.charge * normal.dot(atom.position - background_center) + normal.dot(m.dipole)
-        })
-        .sum::<f64>();
+    let (charge_moment, total_moment) =
+        slab_normal_moments(system, multipoles, normal, charged_cell)?;
+    let background_center = slab_background_center(
+        system,
+        normal,
+        multipoles.iter().map(|m| m.charge).sum(),
+        charged_cell,
+    )?;
     let pref = 2.0 * PI / lattice.volume();
+    // Both moments move with the atoms through the same `q_i n` derivative, so
+    // the charge-square term subtracts inside the bracket exactly as it does
+    // in the energy.
     for (i, m) in multipoles.iter().enumerate() {
-        let gi = normal * (2.0 * pref * mn * m.charge);
+        let gi = normal * (2.0 * pref * (total_moment - charge_moment) * m.charge);
         grad[i] += gi;
         add_center_strain(sigma, system.atoms[i].position - background_center, gi);
     }
-    add_isotropic_strain(sigma, -pref * mn * mn);
+    add_isotropic_strain(
+        sigma,
+        -pref * (total_moment * total_moment - charge_moment * charge_moment),
+    );
     Ok(())
 }
 
@@ -1609,7 +1808,7 @@ fn add_reciprocal_aes(
             // i*(G.mu)*exp(iG.r)
             cmu[i] = Complex::new(-kgmu * expikr.im, kgmu * expikr.re);
             let kqk = m.quadrupole.contract_vecs(g, g);
-            cqt[i] = expikr * (AES_QTHETA_COEFF * kqk);
+            cqt[i] = expikr * (AES_RECIP_QTHETA_SIGN * AES_QTHETA_COEFF * kqk);
             sq += cq[i];
             smu += cmu[i];
             sqt += cqt[i];
@@ -1663,23 +1862,25 @@ fn add_reciprocal_atom_potentials_fast(
         out.scalar[i] += coeff * 2.0 * complex_re_mul_conj(exp_i, sqt);
     }
 
+    // Collect the three axis derivatives into a fixed array and fold them onto
+    // the dipole once. Each axis wrote a distinct component before, so this is
+    // the same arithmetic in the same order - but the `axis` -> x/y/z dispatch
+    // no longer needs a catch-all arm, so the panic path is gone rather than
+    // merely unreachable.
     let axes = [g.x, g.y, g.z];
-    for (axis, gv) in axes.iter().copied().enumerate() {
+    let mut dipole_deriv = [0.0_f64; 3];
+    for (deriv, gv) in dipole_deriv.iter_mut().zip(axes.iter().copied()) {
         let d_smu = Complex::new(-gv * exp_i.im, gv * exp_i.re); // d[i(G.mu)e^{iG.r}]/dmu_axis
-        let mut deriv = 0.0;
         if mask.qmu {
-            deriv += coeff * 2.0 * complex_re_mul_conj(sq, d_smu);
+            *deriv += coeff * 2.0 * complex_re_mul_conj(sq, d_smu);
         }
         if mask.mumu {
-            deriv += coeff * 2.0 * complex_re_mul_conj(smu, d_smu);
-        }
-        match axis {
-            0 => out.dipole[i].x += deriv,
-            1 => out.dipole[i].y += deriv,
-            2 => out.dipole[i].z += deriv,
-            _ => unreachable!(),
+            *deriv += coeff * 2.0 * complex_re_mul_conj(smu, d_smu);
         }
     }
+    out.dipole[i].x += dipole_deriv[0];
+    out.dipole[i].y += dipole_deriv[1];
+    out.dipole[i].z += dipole_deriv[2];
 
     if mask.qtheta {
         let sq_exp_conj = complex_re_mul_conj(sq, exp_i);
@@ -1692,8 +1893,14 @@ fn add_reciprocal_atom_potentials_fast(
             g.z * g.z,
         ];
         // S_theta local contribution is c_theta (G^T theta G) e^{iG.r},
-        // with c_theta=-1/3 for the stored xTB traceless CAMM tensor.
-        let scale = 2.0 * coeff * AES_QTHETA_COEFF * sq_exp_conj;
+        // with c_theta = AES_RECIP_QTHETA_SIGN * AES_QTHETA_COEFF = -1/3 for
+        // the stored xTB traceless CAMM tensor. The sign MUST match the one
+        // used when building `sqt` above: this block is the conjugate
+        // dE/dtheta_i of the same energy, and an unsigned +1/3 here made the
+        // reciprocal quadrupole potential the negative of the variational
+        // derivative (caught by the analytic-vs-FD AES potential-derivative
+        // tests at ~1e-4 on periodic water).
+        let scale = 2.0 * coeff * AES_RECIP_QTHETA_SIGN * AES_QTHETA_COEFF * sq_exp_conj;
         out.quadrupole[i].xx += scale * factors[0];
         out.quadrupole[i].xy += scale * factors[1];
         out.quadrupole[i].yy += scale * factors[2];
@@ -1716,23 +1923,65 @@ fn add_slab_surface_aes(
         )
     })?;
     let normal = slab_normal(lattice, nonperiodic_axis)?;
-    let total_charge: f64 = multipoles.iter().map(|m| m.charge).sum();
-    let background_center = slab_background_center(system, normal, total_charge, charged_cell)?;
-    let mn = multipoles
-        .iter()
-        .zip(system.atoms.iter())
-        .map(|(m, atom)| {
-            m.charge * normal.dot(atom.position - background_center) + normal.dot(m.dipole)
-        })
-        .sum::<f64>();
+    let (charge_moment, total_moment) =
+        slab_normal_moments(system, multipoles, normal, charged_cell)?;
     let pref = 2.0 * PI / lattice.volume();
-    out.pair_energy += pref * mn * mn;
-    let vscale = 2.0 * pref * mn;
+    // Only the part of the dipole-layer artifact this Ewald sum actually
+    // produced. See [`slab_normal_moments`].
+    out.pair_energy += pref * (total_moment * total_moment - charge_moment * charge_moment);
+    let background_center = slab_background_center(
+        system,
+        normal,
+        multipoles.iter().map(|m| m.charge).sum(),
+        charged_cell,
+    )?;
+    // d/dq_i of the expression above: the charge-square term cancels the
+    // charge part of the cross term, leaving twice the DIPOLE moment.
+    let scalar_scale = 2.0 * pref * (total_moment - charge_moment);
+    let dipole_scale = 2.0 * pref * total_moment;
     for (i, atom) in system.atoms.iter().enumerate() {
-        out.scalar[i] += vscale * normal.dot(atom.position - background_center);
-        out.dipole[i] += normal * vscale;
+        out.scalar[i] += scalar_scale * normal.dot(atom.position - background_center);
+        out.dipole[i] += normal * dipole_scale;
     }
     Ok(())
+}
+
+/// The two normal-direction moments a slab correction needs: the one built
+/// from the point charges alone, and the total including the atomic dipoles.
+///
+/// The Yeh-Berkowitz correction removes the dipole-layer artifact a 3D Ewald
+/// sum introduces when it is used on a slab. The artifact is `2 pi M_n^2 / V`
+/// in the moment `M_n` of whatever the sum interacted, so the correction has to
+/// match the sum it is correcting:
+///
+/// * the Coulomb Ewald sums charge-charge, and its correction uses the charge
+///   moment `M^q` ([`crate::ko_ewald::ewald_coulomb_energy_slab_yb`]);
+/// * this AES Ewald sums charge-dipole, dipole-dipole and charge-quadrupole
+///   and deliberately leaves charge-charge to the Coulomb path, so its
+///   artifact is `2 pi [(M^q + M^mu)^2 - (M^q)^2] / V` - the cross and
+///   dipole-dipole parts only.
+///
+/// Using the full `(M^q + M^mu)^2` here would add a second copy of the
+/// charge-charge correction that no sum produced. It is proportional to `1/V`,
+/// so on a slab it decays only as one over the vacuum thickness: measured on a
+/// water layer in a 12 x 12 bohr cell, the total energy drifted 1.4e-4 hartree
+/// when the vacuum was doubled from 60 to 120 bohr, and halved with every
+/// further doubling instead of converging.
+pub(crate) fn slab_normal_moments(
+    system: &PeriodicSystem,
+    multipoles: &[AtomicMultipole],
+    normal: Vec3,
+    charged_cell: ChargedCellTreatment,
+) -> Result<(f64, f64)> {
+    let total_charge: f64 = multipoles.iter().map(|m| m.charge).sum();
+    let background_center = slab_background_center(system, normal, total_charge, charged_cell)?;
+    let mut charge_moment = 0.0;
+    let mut dipole_moment = 0.0;
+    for (m, atom) in multipoles.iter().zip(system.atoms.iter()) {
+        charge_moment += m.charge * normal.dot(atom.position - background_center);
+        dipole_moment += normal.dot(m.dipole);
+    }
+    Ok((charge_moment, charge_moment + dipole_moment))
 }
 
 fn add_dipole_self_aes(
@@ -1820,7 +2069,7 @@ fn add_onsite_polarization(
     out: &mut AesPotentials,
 ) -> Result<()> {
     for (i, (atom, m)) in system.atoms.iter().zip(multipoles.iter()).enumerate() {
-        let elem = params.element(atom.z)?;
+        let elem = params.element_for_atom(i, atom.z)?;
         let dker = elem.dipole_kernel_model();
         let qker = elem.quadrupole_kernel_model();
         out.onsite_polarization_energy += dker * m.dipole.norm2();
@@ -1838,23 +2087,28 @@ fn add_onsite_polarization(
     Ok(())
 }
 
+/// Per-atom AES damping radii. The base radius and valence CN come from the
+/// NN-xTB per-atom overlay when installed (learnable `atom.mprad` /
+/// `atom.mpvcn`), else the element tables bit-identically — which is why this
+/// takes `params` rather than reading the tables directly.
 fn multipole_damping_radii(
+    params: &Gfn2Parameters,
     system: &PeriodicSystem,
     cn: &[f64],
     shift: f64,
     kexp: f64,
     rmax: f64,
-) -> Vec<f64> {
+) -> Result<Vec<f64>> {
     system
         .atoms
         .iter()
         .enumerate()
         .map(|(i, atom)| {
-            let base = multipole_radius_bohr(atom.z);
-            let vcn = multipole_valence_cn(atom.z);
+            let base = params.multipole_radius_for_atom(i, atom.z)?;
+            let vcn = params.multipole_valence_cn_for_atom(i, atom.z)?;
             let arg = cn.get(i).copied().unwrap_or(0.0) - vcn - shift;
             let t1 = (-kexp * arg).exp();
-            base + (rmax - base) / (1.0 + t1)
+            Ok(base + (rmax - base) / (1.0 + t1))
         })
         .collect()
 }
@@ -1958,7 +2212,7 @@ fn add_reciprocal_aes_strain(
                     + gx * gz * (2.0 * q.xz)
                     + gy * gz * (2.0 * q.yz)
                     + gz * gz * q.zz;
-                sqt = sqt + exp_dual * (kqk * AES_QTHETA_COEFF);
+                sqt = sqt + exp_dual * (kqk * AES_RECIP_QTHETA_SIGN * AES_QTHETA_COEFF);
             }
             let mut e = Dual1::from(0.0);
             if mask.qmu {

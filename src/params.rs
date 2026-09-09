@@ -8,6 +8,103 @@ use std::str::FromStr;
 
 pub const GFN2_PARAM_ENV: &str = "GFN2_XTB_PARAM";
 
+/// The bundled GFN2-xTB parameter file.
+///
+/// Provenance: copied verbatim from the `xtb` repository
+/// (<https://github.com/grimme-lab/xtb>, tag `bleed`,
+/// commit `2b5cd4829290775e575807daee21560f851ff7e1`), file `param_gfn2-xtb.txt`.
+/// xtb is distributed under LGPL-3.0-or-later (dual GPL-3.0-or-later), which is
+/// compatible with this crate's GPL-3.0-or-later license; see
+/// `THIRD_PARTY_NOTICES.md`. Method reference: C. Bannwarth, S. Ehlert,
+/// S. Grimme, J. Chem. Theory Comput. 15, 1652 (2019), DOI
+/// 10.1021/acs.jctc.8b01176.
+///
+/// The parameter file itself carries no licence header, so the notice of the
+/// xtb source that defines the method is retained here verbatim (see also
+/// `NOTICE` § 1 and `LICENSES/LGPL-3.0-or-later.txt`). Upstream notice
+/// (verbatim, `src/xtb/gfn2.f90` at the same commit):
+///
+/// ```text
+/// ! This file is part of xtb.
+/// !
+/// ! Copyright (C) 2019-2020 Sebastian Ehlert
+/// !
+/// ! xtb is free software: you can redistribute it and/or modify it under
+/// ! the terms of the GNU Lesser General Public License as published by
+/// ! the Free Software Foundation, either version 3 of the License, or
+/// ! (at your option) any later version.
+/// !
+/// ! xtb is distributed in the hope that it will be useful,
+/// ! but WITHOUT ANY WARRANTY; without even the implied warranty of
+/// ! MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+/// ! GNU Lesser General Public License for more details.
+/// !
+/// ! You should have received a copy of the GNU Lesser General Public License
+/// ! along with xtb.  If not, see <https://www.gnu.org/licenses/>.
+/// ```
+pub const BUNDLED_GFN2_PARAM_TEXT: &str = include_str!("../data/param_gfn2-xtb.txt");
+
+/// Environment variable holding an Ln-xTB overlay parameter-file path.
+///
+/// The Ln-xTB lanthanide re-parametrization is **not bundled**, unlike the
+/// GFN2-xTB and spGFN2 parameter files above. Its values come from the
+/// Supporting Information of a subscription journal article whose publisher's
+/// terms of use prohibit incorporating downloaded material into a repository,
+/// and this crate is published to GitHub, crates.io and PyPI - three
+/// repositories. Attribution does not cure a contract term, so the numbers are
+/// simply not redistributed. See `docs/lnxtb_licensing.md` for the full
+/// assessment, including the finding that copyright in Supporting Information
+/// stays with the AUTHOR (Wiley holds only a non-exclusive licence).
+///
+/// Users who have the article generate the file themselves with
+/// `scripts/extract_lnxtb_params.py`, which reads Supporting Information
+/// Table S62 - already printed in this exact `$Z=` format - and writes a file
+/// for `--ln-xtb-param` / this variable.
+///
+/// Citation: Y.-Y. Zhang, "New Optimized Parameters of Extended Tight-Binding
+/// Method Ln-xTB (Ln = La-Lu) to Explore Lanthanide Molecular Chemistry",
+/// *J. Comput. Chem.* **47**(4), e70321 (2026), DOI 10.1002/jcc.70321.
+pub const LNXTB_PARAM_ENV: &str = "GFN2_LNXTB_PARAM";
+
+/// Where a parameter set was resolved from. See [`resolve_param_source`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParamSource {
+    /// An explicitly supplied path (e.g. CLI `--param` or a Python kwarg).
+    Explicit(String),
+    /// The path taken from the `GFN2_XTB_PARAM` environment variable.
+    Environment(String),
+    /// The parameter file bundled into the binary (see [`BUNDLED_GFN2_PARAM_TEXT`]).
+    Bundled,
+}
+
+impl ParamSource {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Explicit(path) => format!("explicit path `{path}`"),
+            Self::Environment(path) => format!("{GFN2_PARAM_ENV} path `{path}`"),
+            Self::Bundled => "bundled param_gfn2-xtb.txt (xtb tag `bleed`, 2b5cd48)".to_string(),
+        }
+    }
+}
+
+/// Resolve which parameter source to use: an explicit path wins, then the
+/// `GFN2_XTB_PARAM` environment variable, then the bundled default.
+pub fn resolve_param_source(explicit: Option<&str>) -> ParamSource {
+    if let Some(path) = explicit {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return ParamSource::Explicit(trimmed.to_string());
+        }
+    }
+    match env::var(GFN2_PARAM_ENV) {
+        Ok(path) if !path.trim().is_empty() => ParamSource::Environment(path.trim().to_string()),
+        _ => ParamSource::Bundled,
+    }
+}
+
+/// Legacy path-only resolution (explicit > environment). Errors when neither is
+/// set; new code should prefer [`Gfn2Parameters::load`], which falls back to the
+/// bundled parameter file instead of failing.
 pub fn resolve_param_path(explicit: Option<&str>) -> Result<String> {
     if let Some(path) = explicit {
         let trimmed = path.trim();
@@ -72,6 +169,10 @@ pub struct ShellParam {
     pub kcn_raw: Option<f64>,
     pub poly_raw: Option<f64>,
     pub lpar_raw: Option<f64>,
+    /// Shell-resolved multiplier on the third-order kernel `kappa_{a,l}`
+    /// (the NN-xTB paper's learnable `K_{a,l}`). 1.0 in every parameter file
+    /// (the file has no such column); only the NN overlay shifts it.
+    pub third_scale: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -92,6 +193,17 @@ impl ElementParam {
     #[inline]
     pub fn gam3_model(&self) -> f64 {
         self.gam3_raw * 0.1
+    }
+    /// Shell-resolved third-order multiplier `K_{a,l}` for the first shell
+    /// with angular momentum `l` (1.0 when the element has no such shell —
+    /// the kernel for an absent shell is never evaluated).
+    #[inline]
+    pub fn third_order_scale_for(&self, l: AngularMomentum) -> f64 {
+        self.shells
+            .iter()
+            .find(|s| s.l == l)
+            .map(|s| s.third_scale)
+            .unwrap_or(1.0)
     }
     #[inline]
     pub fn dipole_kernel_model(&self) -> f64 {
@@ -181,17 +293,146 @@ impl FromStr for ParameterTarget {
     }
 }
 
+/// **EXPERIMENTAL (NN-xTB)** per-atom parameter overlay: fully materialized
+/// element blocks — the GFN2 baseline plus the network's environment-dependent
+/// additive shifts — one per atom of a specific geometry.
+///
+/// With `atom_overlay == None`, every accessor returns the plain per-element
+/// data bit-identically (the standard GFN2 path pays only an `Option`
+/// discriminant check). Overlays are geometry-specific: they must be rebuilt
+/// whenever the atom count or ordering changes, and consumers address them
+/// through [`Gfn2Parameters::element_for_atom`].
+///
+/// Scope note (v0.5.0): the overlay carries the element-block parameters,
+/// (via the cloned `globpar` of the overlaid parameter set) the global
+/// scalings, the per-atom Pauling EN, and the four RADIUS classes
+/// (`atom.rcov` / `atom.arad` / `atom.mprad` / `atom.mpvcn`). The radii do
+/// not move the basis, so every derivative machine only needs to READ the
+/// per-atom values — geometry derivatives at fixed radii are unchanged
+/// calculus; only radius-direction second derivatives (the NN Hessian's
+/// Eq. 25 radius families) are new calculus and are staged separately.
+#[derive(Clone, Debug, Default)]
+pub struct AtomOverlay {
+    pub per_atom: Vec<ElementParam>,
+    /// Per-atom Pauling electronegativities for the H0 `enscale` factor (the
+    /// NN-xTB learnable `en`). Empty means "use the element table for every
+    /// atom"; when populated it must hold one value per atom (the table value
+    /// plus the head shift, so a zero shift is bit-identical to the table).
+    pub per_atom_en: Vec<f64>,
+    /// Per-atom coordination-number counting radii (the NN-xTB learnable
+    /// `atom.rcov`; SI label `R_atom`). Baseline:
+    /// [`crate::data_tables::covalent_radius_d3_bohr`]. Same
+    /// empty-means-table / materialized-value contract as `per_atom_en`.
+    /// Feeds the GFN2 CN only — the D4 covCN keeps its own frozen radii.
+    pub per_atom_cn_radius: Vec<f64>,
+    /// Per-atom H0 polynomial-scaling radii (the NN-xTB learnable
+    /// `atom.arad`; SI label `R_cov`). Baseline:
+    /// [`crate::data_tables::atomic_radius_bohr`].
+    pub per_atom_poly_radius: Vec<f64>,
+    /// Per-atom AES damping base radii (the NN-xTB learnable `atom.mprad`;
+    /// SI label `R0`). Baseline:
+    /// [`crate::data_tables::multipole_radius_bohr`].
+    pub per_atom_multipole_radius: Vec<f64>,
+    /// Per-atom AES damping valence coordination numbers (the NN-xTB
+    /// learnable `atom.mpvcn`). Baseline:
+    /// [`crate::data_tables::multipole_valence_cn`].
+    pub per_atom_multipole_valence_cn: Vec<f64>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Gfn2Parameters {
     pub info: HashMap<String, String>,
     pub globpar: HashMap<String, f64>,
     pub elements: HashMap<u8, ElementParam>,
     pub pairpar: HashMap<(u8, u8), f64>,
+    /// Experimental NN-xTB per-atom overlay; `None` (the default) is the
+    /// standard element-wise GFN2 parameterization.
+    pub atom_overlay: Option<AtomOverlay>,
 }
 
 impl Gfn2Parameters {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         Self::from_str(&fs::read_to_string(path)?)
+    }
+
+    /// Parse the parameter file bundled into the binary
+    /// ([`BUNDLED_GFN2_PARAM_TEXT`]; xtb tag `bleed`, commit `2b5cd48`).
+    pub fn bundled_gfn2() -> Result<Self> {
+        Self::from_str(BUNDLED_GFN2_PARAM_TEXT)
+    }
+
+    /// Load parameters with the standard resolution order:
+    /// explicit path > `GFN2_XTB_PARAM` environment variable > bundled default.
+    pub fn load(explicit: Option<&str>) -> Result<Self> {
+        match resolve_param_source(explicit) {
+            ParamSource::Explicit(path) | ParamSource::Environment(path) => {
+                Self::from_file(&path)
+            }
+            ParamSource::Bundled => Self::bundled_gfn2(),
+        }
+    }
+
+    /// Load the Ln-xTB lanthanide overlay: an explicit path wins, then the
+    /// `GFN2_LNXTB_PARAM` environment variable ([`LNXTB_PARAM_ENV`]).
+    ///
+    /// There is deliberately NO bundled fallback - see [`LNXTB_PARAM_ENV`] for
+    /// why - so a caller that supplies neither gets an error naming both
+    /// inputs and the generator script, rather than silently plain GFN2
+    /// lanthanides that would look like a converged Ln-xTB result.
+    pub fn load_lnxtb_overlay(explicit: Option<&str>) -> Result<Self> {
+        let path = explicit
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::var(LNXTB_PARAM_ENV)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            })
+            .ok_or_else(|| {
+                Gfn2Error::InvalidInput(format!(
+                    "Ln-xTB requested but no overlay parameter file was given. The Ln-xTB \
+                     parameters are NOT bundled (their source article's publisher terms \
+                     forbid redistributing them; see docs/lnxtb_licensing.md in the source \
+                     repository, which a pip or crates.io install does not carry). Supply one \
+                     with --ln-xtb-param PATH or the {LNXTB_PARAM_ENV} environment \
+                     variable. To produce the file from your own copy of the article's \
+                     Supporting Information, run scripts/extract_lnxtb_params.py from a \
+                     checkout of the source repository; that script ships in no package, so \
+                     a pip or crates.io install does not have it \
+                     (Zhang, J. Comput. Chem. 47(4), e70321 (2026), DOI 10.1002/jcc.70321)."
+                ))
+            })?;
+        Self::from_file(&path)
+    }
+
+    /// Replace the lanthanide blocks (Z=57-71) with the Ln-xTB
+    /// re-parametrization. Call after loading the base GFN2-xTB parameters.
+    ///
+    /// 4f electrons are f-in-core. The Ln-xTB reference protocol (verified
+    /// against the SI energies) sets the number of unpaired electrons to the
+    /// Ln(III) 4f unpaired count, parity-floored for even-electron systems:
+    /// La/Ce/Yb/Lu 0, Pr/Nd/Er/Tm 2, Pm/Sm/Dy/Ho 4, Eu/Gd/Tb 6.
+    pub fn apply_lnxtb_overlay(&mut self, explicit: Option<&str>) -> Result<()> {
+        let overlay = Self::load_lnxtb_overlay(explicit)?;
+        self.apply_element_overlay(&overlay);
+        Ok(())
+    }
+
+    /// Replace element blocks (and merge any `$globpar`/`$pairpar` entries) with
+    /// the ones present in `overlay`. Elements absent from the overlay are kept
+    /// unchanged. Used for drop-in re-parametrizations such as Ln-xTB.
+    pub fn apply_element_overlay(&mut self, overlay: &Gfn2Parameters) {
+        for (z, element) in &overlay.elements {
+            self.elements.insert(*z, element.clone());
+        }
+        for (key, value) in &overlay.globpar {
+            self.globpar.insert(key.clone(), *value);
+        }
+        for (pair, value) in &overlay.pairpar {
+            self.pairpar.insert(*pair, *value);
+        }
     }
 
     pub fn from_str(text: &str) -> Result<Self> {
@@ -263,6 +504,137 @@ impl Gfn2Parameters {
 
     pub fn element(&self, z: u8) -> Result<&ElementParam> {
         self.elements.get(&z).ok_or(Gfn2Error::MissingElement(z))
+    }
+
+    /// Element parameters for a specific ATOM of the current geometry.
+    ///
+    /// Identical to [`Gfn2Parameters::element`] unless an experimental NN-xTB
+    /// [`AtomOverlay`] is installed, in which case the atom's materialized
+    /// (baseline + shift) block is returned. Call sites that evaluate
+    /// atom-resolved physics (basis construction, on-site hardness, third
+    /// order, multipole kernels, repulsion) should use this accessor with the
+    /// atom index; pair- or table-level lookups with no atom context keep
+    /// using `element`.
+    #[inline]
+    pub fn element_for_atom(&self, atom_index: usize, z: u8) -> Result<&ElementParam> {
+        if let Some(overlay) = &self.atom_overlay {
+            return overlay.per_atom.get(atom_index).ok_or_else(|| {
+                Gfn2Error::InvalidInput(format!(
+                    "atom overlay has {} atoms but atom {atom_index} was requested",
+                    overlay.per_atom.len()
+                ))
+            });
+        }
+        self.element(z)
+    }
+
+    /// Pauling electronegativity for one ATOM: the NN-xTB per-atom overlay
+    /// value when present, else the element table
+    /// ([`crate::data_tables::pauling_en`]). Every H0 `enscale` consumer must
+    /// use this accessor (not the bare table) so the learnable `en` reaches
+    /// the Hamiltonian consistently across SCF/gradient/CPHF/k-point paths.
+    #[inline]
+    pub fn pauling_en_for_atom(&self, atom_index: usize, z: u8) -> Result<f64> {
+        if let Some(overlay) = &self.atom_overlay {
+            if !overlay.per_atom_en.is_empty() {
+                return overlay.per_atom_en.get(atom_index).copied().ok_or_else(|| {
+                    Gfn2Error::InvalidInput(format!(
+                        "atom overlay has {} EN values but atom {atom_index} was requested",
+                        overlay.per_atom_en.len()
+                    ))
+                });
+            }
+        }
+        crate::data_tables::pauling_en(z)
+    }
+
+    /// CN counting radius for one ATOM (learnable `atom.rcov`): overlay value
+    /// when present, else [`crate::data_tables::covalent_radius_d3_bohr`].
+    /// Every GFN2 coordination-number consumer (values AND geometry-derivative
+    /// jets) must use this accessor; the D4 covCN keeps its own frozen radii.
+    #[inline]
+    pub fn cn_radius_for_atom(&self, atom_index: usize, z: u8) -> Result<f64> {
+        if let Some(overlay) = &self.atom_overlay {
+            if !overlay.per_atom_cn_radius.is_empty() {
+                return overlay
+                    .per_atom_cn_radius
+                    .get(atom_index)
+                    .copied()
+                    .ok_or_else(|| {
+                        Gfn2Error::InvalidInput(format!(
+                            "atom overlay has {} CN radii but atom {atom_index} was requested",
+                            overlay.per_atom_cn_radius.len()
+                        ))
+                    });
+            }
+        }
+        crate::data_tables::covalent_radius_d3_bohr(z)
+    }
+
+    /// H0 polynomial-scaling radius for one ATOM (learnable `atom.arad`):
+    /// overlay value when present, else
+    /// [`crate::data_tables::atomic_radius_bohr`].
+    #[inline]
+    pub fn poly_radius_for_atom(&self, atom_index: usize, z: u8) -> Result<f64> {
+        if let Some(overlay) = &self.atom_overlay {
+            if !overlay.per_atom_poly_radius.is_empty() {
+                return overlay
+                    .per_atom_poly_radius
+                    .get(atom_index)
+                    .copied()
+                    .ok_or_else(|| {
+                        Gfn2Error::InvalidInput(format!(
+                            "atom overlay has {} poly radii but atom {atom_index} was requested",
+                            overlay.per_atom_poly_radius.len()
+                        ))
+                    });
+            }
+        }
+        crate::data_tables::atomic_radius_bohr(z)
+    }
+
+    /// AES damping base radius for one ATOM (learnable `atom.mprad`): overlay
+    /// value when present, else [`crate::data_tables::multipole_radius_bohr`].
+    #[inline]
+    pub fn multipole_radius_for_atom(&self, atom_index: usize, z: u8) -> Result<f64> {
+        if let Some(overlay) = &self.atom_overlay {
+            if !overlay.per_atom_multipole_radius.is_empty() {
+                return overlay
+                    .per_atom_multipole_radius
+                    .get(atom_index)
+                    .copied()
+                    .ok_or_else(|| {
+                        Gfn2Error::InvalidInput(format!(
+                            "atom overlay has {} multipole radii but atom {atom_index} was \
+                             requested",
+                            overlay.per_atom_multipole_radius.len()
+                        ))
+                    });
+            }
+        }
+        Ok(crate::data_tables::multipole_radius_bohr(z))
+    }
+
+    /// AES damping valence CN for one ATOM (learnable `atom.mpvcn`): overlay
+    /// value when present, else [`crate::data_tables::multipole_valence_cn`].
+    #[inline]
+    pub fn multipole_valence_cn_for_atom(&self, atom_index: usize, z: u8) -> Result<f64> {
+        if let Some(overlay) = &self.atom_overlay {
+            if !overlay.per_atom_multipole_valence_cn.is_empty() {
+                return overlay
+                    .per_atom_multipole_valence_cn
+                    .get(atom_index)
+                    .copied()
+                    .ok_or_else(|| {
+                        Gfn2Error::InvalidInput(format!(
+                            "atom overlay has {} multipole valence CNs but atom {atom_index} \
+                             was requested",
+                            overlay.per_atom_multipole_valence_cn.len()
+                        ))
+                    });
+            }
+        }
+        Ok(crate::data_tables::multipole_valence_cn(z))
     }
 
     /// Optional pair-scaling factor for H0. Legacy `$pairpar` entries are
@@ -407,6 +779,15 @@ impl Gfn2Parameters {
             .get_mut(&z)
             .ok_or(Gfn2Error::MissingElement(z))?;
         let key_upper = key.to_ascii_uppercase();
+        // `KCN*`, `POLY*` and `LPAR*` are single-valued per shell: only index 0 is
+        // ever written through to the shell parameters below. A higher index used to
+        // mutate `raw` and then silently drop the write, leaving `raw` and the shell
+        // data out of sync. Reject it up front, before `raw` is touched.
+        if index > 0 && is_single_valued_shell_key(&key_upper) {
+            return Err(Gfn2Error::InvalidInput(format!(
+                "parameter key {key} is single-valued; index {index} is out of range"
+            )));
+        }
         let raw_values = element.raw.get_mut(&key_upper).ok_or_else(|| {
             Gfn2Error::InvalidInput(format!("element Z={z} has no parameter `{key}`"))
         })?;
@@ -631,6 +1012,7 @@ impl ElementBuilder {
                 kcn_raw: first(&self.raw, &format!("KCN{suffix}")),
                 poly_raw: first(&self.raw, &format!("POLY{suffix}")),
                 lpar_raw: first(&self.raw, &format!("LPAR{suffix}")),
+                third_scale: 1.0,
             });
         }
         Ok(ElementParam {
@@ -773,9 +1155,20 @@ fn parse_ao_labels(ao: &str, line_no: usize) -> Result<Vec<ParsedShellLabel>> {
                 message: format!("expected principal quantum number in ao={ao}"),
             });
         }
+        // Checked: this parses a USER-SUPPLIED parameter file, so a long digit
+        // run must be a parse error rather than a debug panic / release wrap.
         let mut n: u32 = 0;
         while i < chars.len() && chars[i].is_ascii_digit() {
-            n = n * 10 + chars[i].to_digit(10).unwrap();
+            let digit = chars[i]
+                .to_digit(10)
+                .expect("the loop condition just checked this is an ASCII digit");
+            n = n
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(digit))
+                .ok_or_else(|| Gfn2Error::Parse {
+                    line: line_no,
+                    message: format!("principal quantum number overflows in ao={ao}"),
+                })?;
             i += 1;
         }
         if i >= chars.len() {
@@ -839,6 +1232,17 @@ fn first(raw: &HashMap<String, Vec<f64>>, key: &str) -> Option<f64> {
     raw.get(key).and_then(|v| v.first()).copied()
 }
 
+/// True for the per-shell element keys that carry exactly one value: `KCN<l>`,
+/// `POLY<l>` and `LPAR<l>` (`l` in s/p/d/f/g). Only index 0 of these is written
+/// through to `ShellParam`, so any other index is out of range.
+fn is_single_valued_shell_key(key_upper: &str) -> bool {
+    ["KCN", "POLY", "LPAR"].iter().any(|prefix| {
+        key_upper
+            .strip_prefix(prefix)
+            .is_some_and(|suffix| matches!(suffix, "S" | "P" | "D" | "F" | "G"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -886,6 +1290,203 @@ $end
 "#;
 
     #[test]
+    fn bundled_gfn2_parses_and_covers_h_to_rn() {
+        let params = Gfn2Parameters::bundled_gfn2().unwrap();
+        assert_eq!(params.info.get("name").map(String::as_str), Some("GFN2-xTB"));
+        for z in 1..=86u8 {
+            assert!(params.elements.contains_key(&z), "missing Z={z}");
+        }
+        assert!(params.required_global("a1").is_ok());
+    }
+
+    #[test]
+    fn load_falls_back_to_bundled_when_nothing_is_set() {
+        // Explicit empty string and (very likely) unset env for this key.
+        match resolve_param_source(Some("  ")) {
+            ParamSource::Bundled => {
+                let params = Gfn2Parameters::load(Some("  ")).unwrap();
+                assert!(params.elements.contains_key(&6));
+            }
+            ParamSource::Environment(path) => {
+                // CI/dev machines may set GFN2_XTB_PARAM; the env path must win then.
+                assert!(!path.trim().is_empty());
+            }
+            ParamSource::Explicit(_) => panic!("blank explicit path must not resolve"),
+        }
+    }
+
+    #[test]
+    fn set_element_value_rejects_out_of_range_single_valued_shell_keys() {
+        let mut params = Gfn2Parameters::from_str(MINIMAL_PARAM).unwrap();
+        // Index 0 is the only valid index for KCN*/POLY*/LPAR* and still works.
+        params.set_element_value(8, "kcnS", 0, 0.5).unwrap();
+        assert_eq!(params.get_element_value(8, "kcnS", 0).unwrap(), 0.5);
+        assert_eq!(params.element(8).unwrap().shells[0].kcn_raw, Some(0.5));
+
+        for key in ["kcnS", "polyP", "lparS"] {
+            let err = params
+                .set_element_value(8, key, 1, 1.0)
+                .expect_err("index 1 must be rejected for a single-valued shell key");
+            let message = err.to_string();
+            assert!(
+                message.contains("is single-valued") && message.contains(key),
+                "unexpected error message: {message}"
+            );
+        }
+        // The rejected write must not have touched the raw parameter table.
+        assert_eq!(params.get_element_value(8, "polyP", 0).unwrap(), 0.44);
+        assert!(params.get_element_value(8, "polyP", 1).is_err());
+    }
+
+    /// A SYNTHETIC lanthanide overlay in the Ln-xTB shape (`5d6s6p`, two
+    /// elements). The values are invented and deliberately not the published
+    /// ones: the Ln-xTB parameters are not redistributed by this project (see
+    /// [`LNXTB_PARAM_ENV`]), and the wiring these tests guard - `5d6s6p` shell
+    /// ordering, element replacement, everything else left alone - does not
+    /// depend on WHICH numbers arrive. Using real values here would put the
+    /// data back into the repository through the test suite.
+    const SYNTHETIC_LN_OVERLAY: &str = r#"
+$Z= 57
+ao= 5d6s6p
+lev= -1.0 -2.0 -3.0
+exp= 1.5 1.25 1.125
+gam= 0.11
+gam3= 0.011
+kcnD= 0.5
+kcnS= 0.25
+kcnP= 0.125
+dpol= 0.9
+qpol= 0.8
+repa= 0.7
+repb= 30.0
+polyD= -1.5
+polyS= -2.5
+polyP= 3.5
+lparP= -0.25
+lparD= -0.5
+$Z= 71
+ao= 5d6s6p
+lev= -4.0 -5.0 -6.0
+exp= 2.5 2.25 2.125
+gam= 0.22
+gam3= 0.022
+kcnD= 0.6
+kcnS= 0.35
+kcnP= 0.225
+dpol= 1.9
+qpol= 1.8
+repa= 0.8
+repb= 40.0
+polyD= -2.5
+polyS= -3.5
+polyP= 4.5
+lparP= -0.35
+lparD= -0.6
+$end
+"#;
+
+    /// The overlay PARSER must handle the `5d6s6p` shape Ln-xTB uses: three
+    /// shells in d, s, p order, which is the one place the lanthanide blocks
+    /// differ structurally from every main-group block.
+    #[test]
+    fn lanthanide_overlay_parses_the_5d6s6p_shell_shape() {
+        let overlay = Gfn2Parameters::from_str(SYNTHETIC_LN_OVERLAY).unwrap();
+        assert_eq!(overlay.elements.len(), 2);
+        for z in [57u8, 71u8] {
+            let el = overlay.element(z).unwrap();
+            assert_eq!(el.shells.len(), 3, "Z={z} must have 5d6s6p shells");
+            assert_eq!(el.shells[0].l, AngularMomentum::D);
+            assert_eq!(el.shells[1].l, AngularMomentum::S);
+            assert_eq!(el.shells[2].l, AngularMomentum::P);
+        }
+        // An element-only overlay carries no globals; `apply_element_overlay`
+        // merges globals when present, so an accidental one would leak.
+        assert!(overlay.globpar.is_empty());
+        let la = overlay.element(57).unwrap();
+        assert_eq!(la.shells[0].level_ev, -1.0);
+        assert_eq!(la.shells[1].level_ev, -2.0);
+        assert_eq!(la.shells[2].level_ev, -3.0);
+        let lu = overlay.element(71).unwrap();
+        assert_eq!(lu.shells[0].slater, 2.5);
+        assert_eq!(lu.repb, 40.0);
+    }
+
+    /// Applying an overlay must replace exactly the listed elements and leave
+    /// everything else - other elements AND the base globals - untouched.
+    /// This is the regression guard for the `--ln-xtb` path; it used to run on
+    /// the bundled Ln-xTB file and now runs on the synthetic one, which tests
+    /// the same wiring.
+    #[test]
+    fn element_overlay_replaces_lanthanides_and_keeps_the_rest() {
+        let mut params = Gfn2Parameters::bundled_gfn2().unwrap();
+        let carbon_before = params.element(6).unwrap().clone();
+        let la_gfn2_gam = params.element(57).unwrap().gam;
+        let overlay = Gfn2Parameters::from_str(SYNTHETIC_LN_OVERLAY).unwrap();
+        params.apply_element_overlay(&overlay);
+        let la = params.element(57).unwrap();
+        assert_eq!(la.gam, 0.11);
+        assert_ne!(la.gam, la_gfn2_gam, "the overlay must change the La block");
+        assert_eq!(params.element(6).unwrap().gam, carbon_before.gam);
+        // Untouched lanthanides keep whatever the base had.
+        assert_eq!(params.element(58).unwrap().shells.len(), 3);
+        assert!(params.required_global("a1").is_ok());
+    }
+
+    /// Asking for Ln-xTB without a file must FAIL with an actionable message,
+    /// never fall through to plain GFN2 lanthanides - a silent fallback would
+    /// look exactly like a converged Ln-xTB result.
+    #[test]
+    fn lnxtb_overlay_without_a_file_fails_with_an_actionable_message() {
+        // The environment is process-global; only assert on the explicit-path
+        // branch when the variable happens to be set in this environment.
+        if std::env::var(LNXTB_PARAM_ENV).is_ok() {
+            return;
+        }
+        let err = Gfn2Parameters::load_lnxtb_overlay(None)
+            .expect_err("no path and no environment variable must be an error");
+        let message = err.to_string();
+        for needle in [
+            "--ln-xtb-param",
+            LNXTB_PARAM_ENV,
+            "extract_lnxtb_params.py",
+            "10.1002/jcc.70321",
+        ] {
+            assert!(
+                message.contains(needle),
+                "the error must tell the user how to proceed; {needle:?} missing from: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn element_overlay_replaces_only_listed_elements() {
+        let mut base = Gfn2Parameters::from_str(MINIMAL_PARAM).unwrap();
+        let overlay_text = r#"
+$Z= 8
+ao= 2s2p
+lev= -21.5 -11.5
+exp= 2.2 1.8
+gam= 0.75
+gam3= 0.08
+dpol= 4.5
+qpol= 5.5
+repa= 1.9
+repb= 2.3
+$end
+"#;
+        let overlay = Gfn2Parameters::from_str(overlay_text).unwrap();
+        let h_before = base.element(1).unwrap().clone();
+        base.apply_element_overlay(&overlay);
+        let o = base.element(8).unwrap();
+        assert_eq!(o.gam, 0.75);
+        assert_eq!(o.shells[0].level_ev, -21.5);
+        // Untouched element and sections stay intact.
+        assert_eq!(base.element(1).unwrap().gam, h_before.gam);
+        assert_eq!(base.pair_scaling(1, 8), 1.234);
+        assert!(base.required_global("a1").is_ok());
+    }
+
+    #[test]
     fn param_file_output_round_trips_global_element_and_pair_values() {
         let mut params = Gfn2Parameters::from_str(MINIMAL_PARAM).unwrap();
         params.set_global("a1", 0.123);
@@ -924,5 +1525,171 @@ $end
         assert!(labels.iter().any(|label| label == "elem:8:KCNP:0"));
         assert!(!labels.iter().any(|label| label.starts_with("elem:1:")));
         assert!(!labels.iter().any(|label| label == "pair:1:8"));
+    }
+
+    /// Gate for the experimental NN-xTB per-atom overlay: installing an overlay
+    /// whose per-atom blocks are verbatim copies of the element blocks (a
+    /// *zero* shift) must leave the whole GFN2 pipeline bit-for-bit unchanged.
+    /// Any consumption site that still reads `element(z)` where it should read
+    /// `element_for_atom(i, z)` would be invisible here, but any site that
+    /// reads the *wrong* atom's block, or an overlay-blind cache, shows up
+    /// immediately as a last-bit difference.
+    #[test]
+    fn zero_shift_overlay_is_bit_identical() {
+        use crate::math::Vec3;
+        use crate::system::{Atom, PeriodicSystem, ANGSTROM_TO_BOHR as B};
+
+        let system = PeriodicSystem::new(
+            vec![
+                Atom {
+                    z: 8,
+                    position: Vec3::new(0.0, -0.0024138852 * B, 0.0),
+                },
+                Atom {
+                    z: 1,
+                    position: Vec3::new(0.7620624543 * B, 0.5872069426 * B, 0.0),
+                },
+                Atom {
+                    z: 1,
+                    position: Vec3::new(-0.7620624543 * B, 0.5872069426 * B, 0.0),
+                },
+            ],
+            None,
+        );
+
+        let params = Gfn2Parameters::bundled_gfn2().unwrap();
+
+        // Zero-shift overlay: one materialized block per atom, cloned verbatim
+        // from the element table.
+        let mut overlaid = params.clone();
+        overlaid.atom_overlay = Some(AtomOverlay {
+            per_atom: system
+                .atoms
+                .iter()
+                .map(|atom| params.element(atom.z).unwrap().clone())
+                .collect(),
+            // Materialized per-atom EN with zero shift: the accessor must
+            // return values bit-identical to the element table.
+            per_atom_en: system
+                .atoms
+                .iter()
+                .map(|atom| crate::data_tables::pauling_en(atom.z).unwrap() + 0.0)
+                .collect(),
+            // Materialized per-atom radii with zero shift: every radius
+            // accessor must return values bit-identical to its table.
+            per_atom_cn_radius: system
+                .atoms
+                .iter()
+                .map(|atom| crate::data_tables::covalent_radius_d3_bohr(atom.z).unwrap() + 0.0)
+                .collect(),
+            per_atom_poly_radius: system
+                .atoms
+                .iter()
+                .map(|atom| crate::data_tables::atomic_radius_bohr(atom.z).unwrap() + 0.0)
+                .collect(),
+            per_atom_multipole_radius: system
+                .atoms
+                .iter()
+                .map(|atom| crate::data_tables::multipole_radius_bohr(atom.z) + 0.0)
+                .collect(),
+            per_atom_multipole_valence_cn: system
+                .atoms
+                .iter()
+                .map(|atom| crate::data_tables::multipole_valence_cn(atom.z) + 0.0)
+                .collect(),
+        });
+        assert_eq!(
+            overlaid.atom_overlay.as_ref().unwrap().per_atom.len(),
+            system.atoms.len()
+        );
+
+        let baseline_model = crate::model::Gfn2PbcModel::new(params);
+        let overlay_model = crate::model::Gfn2PbcModel::new(overlaid);
+
+        // --- SCF energy and charges ---
+        let electronic_options = crate::electronic::ElectronicOptions::default();
+        let baseline = crate::electronic::run_electronic_core(
+            &system,
+            &baseline_model,
+            electronic_options.clone(),
+        )
+        .unwrap();
+        let overlaid_result = crate::electronic::run_electronic_core(
+            &system,
+            &overlay_model,
+            electronic_options,
+        )
+        .unwrap();
+
+        assert_eq!(
+            overlaid_result.total_energy.to_bits(),
+            baseline.total_energy.to_bits(),
+            "zero-shift overlay changed the total energy: {} vs {}",
+            overlaid_result.total_energy,
+            baseline.total_energy
+        );
+        assert_eq!(
+            overlaid_result.atomic_charges.len(),
+            baseline.atomic_charges.len()
+        );
+        for (i, (got, want)) in overlaid_result
+            .atomic_charges
+            .iter()
+            .zip(baseline.atomic_charges.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "zero-shift overlay changed the charge on atom {i}: {got} vs {want}"
+            );
+        }
+
+        // --- Native analytic gradient ---
+        let gradient_options = crate::native_gradient::NativeAnalyticGradientOptions {
+            compute_stress: false,
+            ..Default::default()
+        };
+        let baseline_gradient = crate::native_gradient::native_analytic_gradient(
+            &system,
+            &baseline_model,
+            gradient_options.clone(),
+        )
+        .unwrap();
+        let overlaid_gradient = crate::native_gradient::native_analytic_gradient(
+            &system,
+            &overlay_model,
+            gradient_options,
+        )
+        .unwrap();
+
+        assert_eq!(
+            overlaid_gradient.total_energy.to_bits(),
+            baseline_gradient.total_energy.to_bits(),
+            "zero-shift overlay changed the gradient-path total energy"
+        );
+        assert_eq!(
+            overlaid_gradient.gradient.len(),
+            baseline_gradient.gradient.len()
+        );
+        for (i, (got, want)) in overlaid_gradient
+            .gradient
+            .iter()
+            .zip(baseline_gradient.gradient.iter())
+            .enumerate()
+        {
+            for (component, (g, w)) in got
+                .to_array()
+                .iter()
+                .zip(want.to_array().iter())
+                .enumerate()
+            {
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "zero-shift overlay changed gradient atom {i} component {component}: {g} vs {w}"
+                );
+            }
+        }
     }
 }
