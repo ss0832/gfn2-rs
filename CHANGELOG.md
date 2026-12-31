@@ -4,6 +4,23 @@ All notable changes to gfn2-rs. Versions before 0.5.0 had no changelog; the
 0.4.x entries below are reconstructed from release notes that were scattered
 through `docs/` and source comments.
 
+## [Unreleased]
+
+### Corrected (references)
+
+- We cited the wrong first author and the wrong title for the NN-xTB paper in
+  `README.md` and `THIRD_PARTY_NOTICES.md`, including in release 0.6.1. The
+  first author is Yufan Xia, not "J. Xia", and the title is "NN-xTB: density
+  functional accuracy at semi empirical speed with neural network extended
+  tight binding" (Y. Xia, A. Thie, J. Soon, G. M. J. Barca, Nat. Commun. 17,
+  7302 (2026)). We apologize to Yufan Xia and to all of the authors for these
+  errors.
+- We cited the wrong first author for the EEQ-BC paper in
+  `THIRD_PARTY_NOTICES.md`, including in releases 0.4.5 and 0.6.1. The first
+  author is Thomas Froitzheim, not "S. Froitzheim" (T. Froitzheim, M. Müller,
+  A. Hansen, S. Grimme, J. Chem. Phys. 162, 214109 (2025)). We apologize to
+  Thomas Froitzheim and to all of the authors for this error.
+
 ## [0.6.1] - released
 
 ### Fixed (licensing) — the binaries now carry the notices they owe

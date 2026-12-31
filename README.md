@@ -435,8 +435,9 @@ this implementation; `ORACLE_NOTES.md` has the per-quantity details.
    the required syntax). The article is subscription-access and must be obtained
    from the publisher. See `THIRD_PARTY_NOTICES.md` section 2 and
    `docs/lnxtb_licensing.md`.
-6. J. Xia et al., "Neural-network-parametrized extended tight-binding," Nat.
-   Commun. 17, 7302 (2026). DOI:
+6. Y. Xia, A. Thie, J. Soon, G. M. J. Barca, "NN-xTB: density functional
+   accuracy at semi empirical speed with neural network extended tight
+   binding," Nat. Commun. 17, 7302 (2026). DOI:
    [10.1038/s41467-026-73184-z](https://doi.org/10.1038/s41467-026-73184-z).
    The experimental NN-xTB module (`src/nn/`) follows this architecture; the
    implementation-level caveats and deliberate divergences are documented in
